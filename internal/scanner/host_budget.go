@@ -103,9 +103,29 @@ func (c *budgetConn) Close() error {
 }
 
 type scanDialer struct {
-	hosts *hostBudget
-	ticks <-chan time.Time
-	gap   time.Duration
+	hosts          *hostBudget
+	ticks          <-chan time.Time
+	gap            time.Duration
+	blockLocal     bool
+	interfaceAddrs func() ([]net.Addr, error)
+}
+
+var errLocalScanDisabled = errors.New("host-local connections are disabled")
+
+// Compare host addresses, not interface subnets: other machines on the same
+// private network remain legitimate targets. Unmap IPv4 and ignore IPv6 zones
+// when comparing identity. Unspecified addresses can also connect locally.
+func localScanAddress(ip netip.Addr, addresses []net.Addr) bool {
+	ip = ip.Unmap().WithZone("")
+	if ip.IsLoopback() || ip.IsUnspecified() {
+		return true
+	}
+	for _, address := range addresses {
+		if prefix, err := netip.ParsePrefix(address.String()); err == nil && prefix.Addr().Unmap().WithZone("") == ip {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *scanDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
@@ -134,6 +154,20 @@ func (d *scanDialer) DialContextWithTimeout(ctx context.Context, network, addres
 	}
 	lastErr := errors.New("no destination addresses")
 	for _, ip := range ips {
+		if d.blockLocal {
+			lookup := d.interfaceAddrs
+			if lookup == nil {
+				lookup = net.InterfaceAddrs
+			}
+			addresses, err := lookup()
+			if err != nil {
+				return nil, err
+			}
+			if localScanAddress(ip, addresses) {
+				lastErr = errLocalScanDisabled
+				continue
+			}
+		}
 		release, err := d.hosts.acquire(ctx, ip, d.gap)
 		if err != nil {
 			return nil, err

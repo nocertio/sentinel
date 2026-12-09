@@ -3,6 +3,7 @@ package scanner
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -122,4 +123,57 @@ func TestGentleScanSkipsExtraProbes(t *testing.T) {
 func TestInterleaveTargets(t *testing.T) {
 	targets := []target{{host: "a", port: 1}, {host: "a", port: 2}, {host: "a", port: 3}, {host: "b", port: 1}, {host: "b", port: 2}, {host: "c", port: 1}}
 	require.Equal(t, []target{targets[0], targets[3], targets[5], targets[1], targets[4], targets[2]}, interleaveTargets(targets))
+}
+
+func TestLocalScanAddressDoesNotBlockRemotePrivateNetworks(t *testing.T) {
+	addresses := []net.Addr{&net.IPNet{IP: net.ParseIP("10.20.30.40"), Mask: net.CIDRMask(24, 32)}, &net.IPNet{IP: net.ParseIP("fe80::42"), Mask: net.CIDRMask(64, 128)}}
+	for _, tc := range []struct {
+		ip    string
+		local bool
+	}{
+		{"127.0.0.1", true}, {"127.12.0.1", true}, {"::1", true}, {"0.0.0.0", true}, {"::", true},
+		{"10.20.30.40", true}, {"::ffff:10.20.30.40", true}, {"fe80::42%eth0", true},
+		{"10.20.30.41", false}, {"172.16.0.8", false}, {"192.168.1.5", false}, {"fe80::43%eth0", false}, {"192.0.2.1", false},
+	} {
+		t.Run(tc.ip, func(t *testing.T) {
+			require.Equal(t, tc.local, localScanAddress(netip.MustParseAddr(tc.ip), addresses))
+		})
+	}
+}
+
+func TestLocalScanGuardFailsClosedAndRechecksInterfaces(t *testing.T) {
+	ticks := make(chan time.Time, 1)
+	ticks <- time.Now()
+	host := &hostBudget{}
+	d := &scanDialer{hosts: host, ticks: ticks, blockLocal: true, interfaceAddrs: func() ([]net.Addr, error) { return nil, errors.New("cannot inspect interfaces") }}
+	_, err := d.DialContext(context.Background(), "tcp", "192.0.2.1:443")
+	require.EqualError(t, err, "cannot inspect interfaces")
+	require.Empty(t, host.hosts)
+	// Interface addresses are read at connection time, including during enum
+	// and after a network reconfiguration. No stale address cache is retained.
+	d.interfaceAddrs = func() ([]net.Addr, error) {
+		return []net.Addr{&net.IPNet{IP: net.ParseIP("192.0.2.1"), Mask: net.CIDRMask(24, 32)}}, nil
+	}
+	_, err = d.DialContext(context.Background(), "tcp", "192.0.2.1:443")
+	require.ErrorIs(t, err, errLocalScanDisabled)
+	require.Empty(t, host.hosts)
+	require.Len(t, ticks, 1, "blocked probes must not consume a connection token")
+}
+
+func TestLocalScanGuardCoversCIDRAndEnumeration(t *testing.T) {
+	cert := testutil.Certificate(t, nil)
+	port, connections := certificateServer(t, cert, tls.VersionTLS13)
+	s := New(slog.Default())
+	s.SetAllowLocalScan(false)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	outputs, _ := s.ScanStream(ctx, ScanConfig{IPRanges: []string{"127.0.0.1/32"}, Ports: []int{port}, DeepEnum: true})
+	for range outputs {
+		t.Error("unexpected local observation")
+	}
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	_, complete := s.runCipherEnum(ctx, "localhost", "127.0.0.1", port, 100*time.Millisecond, ticker)
+	require.False(t, complete)
+	require.Zero(t, connections.Load())
 }

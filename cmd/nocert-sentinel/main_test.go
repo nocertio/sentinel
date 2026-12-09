@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/user"
@@ -11,7 +12,31 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"nocert.io/sentinel/internal/sentinel"
+	"nocert.io/sentinel/internal/transport"
 )
+
+func TestStartupExitCode(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"missing token", sentinel.ErrTokenRequired, 78},
+		{"invalid local identity", fmt.Errorf("load: %w", sentinel.ErrSetupRequired), 78},
+		{"invalid token", &transport.HTTPError{StatusCode: 401}, 78},
+		{"forbidden", &transport.HTTPError{StatusCode: 403}, 78},
+		{"capacity or conflict", &transport.HTTPError{StatusCode: 409}, 78},
+		{"timeout", &transport.HTTPError{StatusCode: 408}, 1},
+		{"rate limited", &transport.HTTPError{StatusCode: 429}, 1},
+		{"unavailable", &transport.HTTPError{StatusCode: 503}, 1},
+		{"other failure", errors.New("network failure"), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, startupExitCode(fmt.Errorf("startup: %w", tc.err)))
+		})
+	}
+}
 
 func TestResolveEnrollToken(t *testing.T) {
 	assert.Equal(t, "from-flag", resolveEnrollToken("from-flag", "from-env"), "flag takes priority over env")

@@ -4,13 +4,17 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+# Start succeeds only after a signed backend response, before executing tasks.
+TimeoutStartSec=5min
 # First-boot self-enroll: cloud-init / the operator drops NOCERT_ENROLL_TOKEN here.
 # Optional (leading "-"): a normally-enrolled host has no such file and must still start.
 EnvironmentFile=-/etc/nocert-sentinel/enroll.env
 ExecStart=/usr/bin/nocert-sentinel --config /etc/nocert-sentinel/config.yaml
 Restart=on-failure
-RestartSec=10
+RestartSec=60
+RestartPreventExitStatus=78
 
 User=nocert-sentinel
 Group=nocert-sentinel

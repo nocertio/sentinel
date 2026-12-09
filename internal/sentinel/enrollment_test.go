@@ -75,6 +75,9 @@ func TestEnrollmentMachineIdentity(t *testing.T) {
 			got, err := s.ensureRegistered(ctx, tc.token)
 			if tc.wantError {
 				require.Error(t, err)
+				if tc.token == "" {
+					require.ErrorIs(t, err, ErrSetupRequired)
+				}
 				require.Nil(t, got, "a cloned identity must not be used after a failed enrollment")
 				require.Empty(t, cfg.SentinelID)
 			} else {
@@ -158,4 +161,23 @@ func TestCleanClonesWithSameMachineID(t *testing.T) {
 		require.Equal(t, os.FileMode(0600), info.Mode().Perm())
 	}
 	require.Equal(t, int32(2), calls.Load(), "restarts must preserve each clone's identity")
+}
+
+func TestRegistrationStorageFailureNeedsRepair(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = json.NewEncoder(w).Encode(transport.RegisterResponse{SentinelID: "registered", KeyID: "new-key"})
+	}))
+	defer server.Close()
+	parent := filepath.Join(t.TempDir(), "not-a-directory")
+	require.NoError(t, os.WriteFile(parent, []byte("preserve"), 0600))
+	cfg := &config.Config{ServerURL: server.URL, KeyFile: filepath.Join(parent, "key.json")}
+	s := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	_, err := s.ensureRegistered(t.Context(), "test-token")
+	require.ErrorIs(t, err, ErrSetupRequired)
+	require.Equal(t, int32(1), calls.Load())
+	data, err := os.ReadFile(parent)
+	require.NoError(t, err)
+	require.Equal(t, "preserve", string(data))
 }

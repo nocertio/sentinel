@@ -123,10 +123,11 @@ type Prober interface {
 
 // Scanner discovers TLS certificates on the network.
 type Scanner struct {
-	hosts  hostBudget
-	gentle atomic.Bool
-	logger *slog.Logger
-	prober Prober
+	hosts      hostBudget
+	gentle     atomic.Bool
+	blockLocal atomic.Bool
+	logger     *slog.Logger
+	prober     Prober
 }
 
 func New(logger *slog.Logger) *Scanner {
@@ -142,6 +143,10 @@ func NewWithProber(logger *slog.Logger, prober Prober) *Scanner {
 
 // SetGentle applies the centrally selected profile to subsequent scans.
 func (s *Scanner) SetGentle(enabled bool) { s.gentle.Store(enabled) }
+
+// SetAllowLocalScan applies the operator's host-local connection policy to
+// every probe, including hostname tasks, SNI re-probes and cipher enumeration.
+func (s *Scanner) SetAllowLocalScan(allowed bool) { s.blockLocal.Store(!allowed) }
 
 func (s *Scanner) applyProfile(cfg *ScanConfig) {
 	cfg.gentle = s.gentle.Load()
@@ -159,7 +164,7 @@ func (s *Scanner) dialer(ticks <-chan time.Time, gentle bool) *scanDialer {
 	if gentle {
 		gap = time.Second
 	}
-	return &scanDialer{hosts: &s.hosts, ticks: ticks, gap: gap}
+	return &scanDialer{hosts: &s.hosts, ticks: ticks, gap: gap, blockLocal: s.blockLocal.Load()}
 }
 
 // ScanStream starts a concurrent scan and returns a channel of probe
@@ -514,8 +519,9 @@ func (s *Scanner) runCipherEnum(ctx context.Context, sniHost, peerIP string, por
 // ScanHostname starts a single-target scan against an FQDN. The dialer
 // resolves the FQDN before applying the destination-IP connection budget;
 // SNI is set to the FQDN so virtual-hosted endpoints serve the right
-// certificate. SNI re-probing for SAN names also runs, exactly as on a
-// CIDR-based scan target.
+// certificate. SAN expansion belongs to the backend for an explicit FQDN.
+// Ports retain their order so slow ports cannot overtake the first probe;
+// the shared destination-IP budget serializes their connections anyway.
 //
 // deepEnum=true also runs TLS cipher enumeration after the fast probe.
 //
@@ -528,17 +534,20 @@ func (s *Scanner) ScanHostname(ctx context.Context, fqdn string, ports []int, ti
 	cfg := ScanConfig{
 		Ports:   ports,
 		Timeout: timeout,
-		// Single target: no point in spinning up the default 50 workers
-		// and 100 conns/s rate budget. One worker is plenty.
-		Workers:       1,
-		MaxConnPerSec: DefaultMaxConnPerSec,
-		DeepEnum:      deepEnum,
+		// Keep the first configured port ahead of slower secondary ports.
+		Workers:        1,
+		MaxConnPerSec:  DefaultMaxConnPerSec,
+		DeepEnum:       deepEnum,
+		SkipSNIReprobe: true,
 	}
 
 	targets := make([]target, 0, len(ports))
 	for _, port := range ports {
 		targets = append(targets, target{host: fqdn, port: port, serverName: fqdn})
 	}
+
+	// Preserve port order while discarding duplicate requests.
+	targets = interleaveTargets(targets)
 
 	s.applyProfile(&cfg)
 	// Keep pending results bounded when report delivery pauses the consumer.

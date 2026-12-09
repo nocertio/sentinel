@@ -23,6 +23,7 @@ import (
 	commonsentinel "nocert.io/common/pkg/api/sentinel"
 	"nocert.io/common/pkg/certinfo"
 	"nocert.io/common/pkg/tlsprobe"
+	"nocert.io/sentinel/internal/testutil"
 )
 
 type pendingResultProber struct{ calls atomic.Int32 }
@@ -30,6 +31,86 @@ type pendingResultProber struct{ calls atomic.Int32 }
 func (p *pendingResultProber) Probe(context.Context, string, int, time.Duration, string) (*tlsprobe.Result, error) {
 	p.calls.Add(1)
 	return &tlsprobe.Result{PeerIP: "192.0.2.1", RawChain: [][]byte{{0x30, 0x00}}}, nil
+}
+
+type orderedHostnameProber struct {
+	started chan int
+	release chan struct{}
+}
+
+func (p *orderedHostnameProber) Probe(ctx context.Context, host string, port int, _ time.Duration, sni string) (*tlsprobe.Result, error) {
+	if host != "fixture.invalid" || sni != host {
+		return nil, fmt.Errorf("unexpected target %s / %s", host, sni)
+	}
+	p.started <- port
+	if port != 443 {
+		return nil, fmt.Errorf("connection refused")
+	}
+	select {
+	case <-p.release:
+		return &tlsprobe.Result{PeerIP: "192.0.2.1", RawChain: [][]byte{{0x30, 0x00}}}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestHostnamePreservesFirstPortAndStreamsBeforeCompletion(t *testing.T) {
+	for _, gentle := range []bool{false, true} {
+		t.Run(fmt.Sprint("gentle=", gentle), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				p := &orderedHostnameProber{started: make(chan int, 3), release: make(chan struct{})}
+				s := NewWithProber(slog.Default(), p)
+				s.SetGentle(gentle)
+				ch, meta := s.ScanHostname(ctx, "fixture.invalid", []int{443, 8443, 443}, time.Second, false)
+				require.Equal(t, 443, <-p.started)
+				time.Sleep(time.Second)
+				synctest.Wait()
+				require.Empty(t, p.started, "secondary ports must not overtake the initial probe")
+				close(p.release)
+				first := <-ch
+				require.Equal(t, 443, first.Port)
+				require.Equal(t, "fixture.invalid", first.SNI)
+				for range ch {
+					t.Fatal("failed secondary ports must not fabricate observations")
+				}
+				require.Equal(t, 8443, <-p.started)
+				require.Empty(t, p.started)
+				require.Equal(t, 2, meta.TotalTargets, "duplicate ports are discarded")
+			})
+		})
+	}
+}
+
+func TestHostnameEmptyPortsDoNotExpandScope(t *testing.T) {
+	p := &pendingResultProber{}
+	ch, meta := NewWithProber(slog.Default(), p).ScanHostname(context.Background(), "fixture.invalid", nil, time.Second, false)
+	for range ch {
+		t.Fatal("empty ports must not produce a probe")
+	}
+	require.Zero(t, meta.TotalTargets)
+	require.Zero(t, p.calls.Load())
+}
+
+func TestHostnameCollectsOnceWithoutExpandingCertificateSANs(t *testing.T) {
+	cert := testutil.Certificate(t, func(c *x509.Certificate) {
+		c.DNSNames = []string{"localhost", "other.fixture.invalid"}
+	})
+	port, connections := certificateServer(t, cert, tls.VersionTLS13)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ch, _ := New(slog.Default()).ScanHostname(ctx, "localhost", []int{port, port}, time.Second, false)
+	var results []ProbeOutput
+	for out := range ch {
+		results = append(results, out)
+	}
+	require.NoError(t, ctx.Err())
+	require.Len(t, results, 1)
+	require.Equal(t, "localhost", results[0].SNI)
+	require.Equal(t, cert.Certificate, results[0].Chain)
+	require.False(t, results[0].TLS.DeepEnumAttempted)
+	require.Equal(t, int32(1), connections.Load(), "SAN discovery is handled by the backend")
 }
 
 func TestTargetedScanBackpressureAndCancellation(t *testing.T) {
