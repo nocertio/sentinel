@@ -25,11 +25,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/dns/dnsmessage"
 
 	commonsentinel "nocert.io/common/pkg/api/sentinel"
 	"nocert.io/common/pkg/httpsig"
@@ -755,6 +757,152 @@ func TestKubernetesScanReportsExtractionTruncation(t *testing.T) {
 	}
 }
 
+// The API deliberately waits for presence before releasing its result. A quiet
+// Kubernetes request must not make an otherwise connected agent appear stale.
+func TestKubernetesScanHeartbeatDuringSlowAPI(t *testing.T) {
+	for _, accept := range []bool{true, false} {
+		t.Run(fmt.Sprintf("heartbeat_accepted_%t", accept), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			present := make(chan struct{})
+			var once sync.Once
+			rec := &reportRecorder{accept: accept, onReport: func(r transport.ReportRequest) {
+				if r.Status == commonsentinel.ReportStatusPartial {
+					once.Do(func() { close(present) })
+				}
+			}}
+			s := newTestSentinelWithClient(t, rec.server(t), true)
+			s.batchTimeout = 20 * time.Millisecond
+			var certificate []byte
+			certificate = configureKubernetesTestAPI(t, s, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v1/secrets" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				select {
+				case <-present:
+					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{
+						"metadata": map[string]string{"namespace": "default", "name": "web-tls"},
+						"type":     "kubernetes.io/tls",
+						"data":     map[string][]byte{"tls.crt": certificate},
+					}}})
+				case <-r.Context().Done():
+				}
+			})
+			s.triggerKubernetesScan(ctx, "task-kubernetes")
+			require.NoError(t, ctx.Err(), "scan should finish after a heartbeat, without exhausting its deadline")
+			require.GreaterOrEqual(t, len(rec.reports), 2)
+			for _, report := range rec.reports[:len(rec.reports)-1] {
+				assert.Equal(t, transport.ReportRequest{TaskID: "task-kubernetes", Status: commonsentinel.ReportStatusPartial}, report,
+					"presence carries no inventory or reconciliation state")
+			}
+			final := rec.reports[len(rec.reports)-1]
+			assert.Equal(t, commonsentinel.ReportStatusCompleted, final.Status)
+			require.Len(t, final.Certificates, 1)
+			block, _ := pem.Decode(certificate)
+			assert.Equal(t, block.Bytes, final.Certificates[0].DER)
+			require.Len(t, final.KubernetesObservations, 1)
+			require.Len(t, final.KubernetesSweeps, 1)
+			assert.True(t, final.KubernetesSweeps[0].Complete)
+			assert.Equal(t, []string{"secret/default/web-tls/tls.crt"}, final.KubernetesSweeps[0].ObservedKeys)
+			require.NotNil(t, final.KubernetesClustersConfigured)
+			assert.Equal(t, 1, *final.KubernetesClustersConfigured)
+			assert.False(t, s.kubeScanning.Load())
+		})
+	}
+}
+
+func TestKubernetesScanCompletionStopsBlockedHeartbeat(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	present, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	rec := &reportRecorder{accept: true, onReport: func(r transport.ReportRequest) {
+		if r.Status == commonsentinel.ReportStatusPartial {
+			once.Do(func() { close(present) })
+			<-release
+		}
+	}}
+	s := newTestSentinelWithClient(t, rec.server(t), true)
+	t.Cleanup(func() { close(release) })
+	s.batchTimeout = 20 * time.Millisecond
+	configureKubernetesTestAPI(t, s, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/secrets" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		select {
+		case <-present:
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		case <-r.Context().Done():
+		}
+	})
+	s.triggerKubernetesScan(ctx, "task-kubernetes")
+	require.NoError(t, ctx.Err(), "completion must cancel an unanswered heartbeat")
+	require.Len(t, rec.reports, 2)
+	assert.Equal(t, commonsentinel.ReportStatusPartial, rec.reports[0].Status)
+	assert.Equal(t, commonsentinel.ReportStatusCompleted, rec.reports[1].Status)
+	assert.True(t, rec.reports[1].KubernetesSweeps[0].Complete)
+	assert.False(t, s.kubeScanning.Load())
+}
+
+func TestKubernetesScanCancellationStopsBlockedHeartbeat(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	present, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	rec := &reportRecorder{accept: true, onReport: func(r transport.ReportRequest) {
+		if r.Status == commonsentinel.ReportStatusPartial {
+			once.Do(func() { close(present) })
+			<-release // backend does not answer the heartbeat
+		}
+	}}
+	s := newTestSentinelWithClient(t, rec.server(t), true)
+	t.Cleanup(func() { close(release) })
+	s.batchTimeout = 20 * time.Millisecond
+	configureKubernetesTestAPI(t, s, func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.triggerKubernetesScan(ctx, "task-kubernetes")
+	}()
+	select {
+	case <-present:
+	case <-time.After(2 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("no heartbeat while the Kubernetes API is blocked")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancellation did not stop the Kubernetes sweep and blocked heartbeat")
+	}
+	assert.False(t, s.kubeScanning.Load())
+	require.Len(t, rec.reports, 1, "cancelled work must not finalize reconciliation")
+	assert.Equal(t, commonsentinel.ReportStatusPartial, rec.reports[0].Status)
+}
+
+func configureKubernetesTestAPI(t *testing.T, s *Sentinel, handler http.HandlerFunc) []byte {
+	t.Helper()
+	api := httptest.NewTLSServer(handler)
+	t.Cleanup(api.Close)
+	dir := t.TempDir()
+	caFile, tokenFile := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "token")
+	certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: api.Certificate().Raw})
+	require.NoError(t, os.WriteFile(caFile, certificate, 0o600))
+	require.NoError(t, os.WriteFile(tokenFile, []byte("test-token"), 0o600))
+	s.cfg.AllowKubernetesScan = boolPtr(true)
+	s.cfg.KubernetesClusters = []config.KubernetesCluster{{
+		Name: "cluster", Server: api.URL, CAFile: caFile, TokenFile: tokenFile,
+	}}
+	s.kubeScanner = kubernetes.NewScanner(s.logger)
+	return certificate
+}
+
 // TestRun_ServiceModeSelfEnrollsOnceThenReuses guards the idempotent
 // service-mode self-enroll path: a token from config/env must register ONCE
 // when no key exists, and must NOT re-register on subsequent startups (the
@@ -834,4 +982,92 @@ func TestNetworkScanHeartbeatDuringSilentSweep(t *testing.T) {
 	}
 	assert.GreaterOrEqual(t, heartbeats, 1, "a silent sweep must emit at least one presence heartbeat")
 	assert.Equal(t, 1, completed, "the scan still ends with exactly one completion report")
+}
+
+// All network traffic in this reproduction stays on loopback.
+func TestNetworkTaskHonorsLocalScanSwitchAfterDNS(t *testing.T) {
+	dns, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dns.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, addr, err := dns.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			var p dnsmessage.Parser
+			hdr, err := p.Start(buf[:n])
+			if err != nil {
+				continue
+			}
+			q, err := p.Question()
+			if err != nil {
+				continue
+			}
+			b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: hdr.ID, Response: true, RecursionAvailable: true})
+			_ = b.StartQuestions()
+			_ = b.Question(q)
+			_ = b.StartAnswers()
+			if q.Type == dnsmessage.TypeA {
+				_ = b.AResource(dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 1}, dnsmessage.AResource{A: [4]byte{127, 0, 0, 1}})
+			}
+			wire, err := b.Finish()
+			if err == nil {
+				_, _ = dns.WriteTo(wire, addr)
+			}
+		}
+	}()
+	old := net.DefaultResolver
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "udp", dns.LocalAddr().String())
+	}}
+	defer func() { net.DefaultResolver = old }()
+	target, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	var accepted atomic.Int32
+	go func() {
+		for {
+			c, err := target.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			_ = c.Close()
+		}
+	}()
+	_, rawPort, _ := net.SplitHostPort(target.Addr().String())
+	port, _ := strconv.Atoi(rawPort)
+	for _, allowed := range []bool{false, true} {
+		rec := &reportRecorder{accept: true}
+		wired := newTestSentinelWithClient(t, rec.server(t), true)
+		wired.cfg.AllowLocalScan = boolPtr(allowed)
+		s := New(wired.cfg, wired.logger)
+		s.client = wired.client
+		s.applyConfig(transport.SentinelConfig{IPRanges: []string{"192.0.2.0/24"}, Ports: []int{port}, ScanEnabled: true})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		before := accepted.Load()
+		if !allowed {
+			require.NoError(t, s.dispatchTask(ctx, transport.TaskResponse{ID: "local-control", Type: commonsentinel.TaskTypeLocalScan}))
+		}
+		for _, body := range []commonsentinel.NetworkScanPayload{
+			{Fqdn: "probe.audit.invalid", Ports: []int{port}},
+			{Targets: []commonsentinel.TargetSpec{{IP: "127.0.0.1", Port: port}}},
+		} {
+			payload, err := json.Marshal(body)
+			require.NoError(t, err)
+			require.NoError(t, s.dispatchTask(ctx, transport.TaskResponse{ID: "network-test", Type: commonsentinel.TaskTypeNetworkScan, Payload: payload}))
+		}
+		cancel()
+		if allowed {
+			require.Greater(t, accepted.Load(), before)
+		} else {
+			require.Equal(t, before, accepted.Load(), "disabled local scans must not dial loopback via network tasks")
+		}
+	}
 }

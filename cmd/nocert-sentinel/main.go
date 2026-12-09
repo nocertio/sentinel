@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 
 	"nocert.io/sentinel/internal/config"
 	"nocert.io/sentinel/internal/sentinel"
+	"nocert.io/sentinel/internal/transport"
 	"nocert.io/sentinel/internal/version"
 )
 
@@ -26,6 +28,9 @@ const serviceUser = "nocert-sentinel"
 
 // serviceUnit is the systemd unit shipped by the package.
 const serviceUnit = "nocert-sentinel"
+
+// EX_CONFIG: the packaged unit leaves these failures visible without restarting.
+const exitConfiguration = 78
 
 func main() {
 	configPath := flag.String("config", "/etc/nocert-sentinel/config.yaml", "path to configuration file")
@@ -46,7 +51,7 @@ func main() {
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		os.Exit(exitConfiguration)
 	}
 
 	if *checkImage {
@@ -65,7 +70,7 @@ func main() {
 	// rename overwrite it. Confine the key file to the config directory.
 	if err := enforceKeyFileUnderConfigDir(*configPath, cfg.KeyFile); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		os.Exit(exitConfiguration)
 	}
 
 	logger := setupLogger(cfg.LogLevel, cfg.LogFormat)
@@ -99,7 +104,7 @@ func main() {
 		if err := finishEnroll(cfg, *configPath, logger); err != nil {
 			logger.Error("enrolled, but the service is not running the new identity",
 				"error", err,
-				"action", "sudo systemctl enable --now nocert-sentinel",
+				"action", "sudo systemctl restart nocert-sentinel",
 			)
 			os.Exit(1)
 		}
@@ -113,10 +118,22 @@ func main() {
 	serviceToken := resolveEnrollToken(os.Getenv("NOCERT_ENROLL_TOKEN"), cfg.EnrollToken)
 	if err := s.Run(ctx, serviceToken); err != nil {
 		logger.Error("sentinel exited with error", "error", err)
-		os.Exit(1)
+		os.Exit(startupExitCode(err))
 	}
 
 	logger.Info("nocert-sentinel stopped")
+}
+
+func startupExitCode(err error) int {
+	if errors.Is(err, sentinel.ErrSetupRequired) {
+		return exitConfiguration
+	}
+	var status *transport.HTTPError
+	if errors.As(err, &status) && status.StatusCode >= 400 && status.StatusCode < 500 &&
+		status.StatusCode != 408 && status.StatusCode != 429 {
+		return exitConfiguration
+	}
+	return 1
 }
 
 // finishEnroll turns enrollment into a one-liner: after a successful register

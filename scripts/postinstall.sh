@@ -22,7 +22,10 @@ if [ -d /run/systemd/system ]; then
     systemctl enable nocert-sentinel
     # On upgrade, restart to pick up the new binary; no-op on first install
     # (the operator starts the service after enrollment).
-    systemctl try-restart nocert-sentinel
+    # Backend availability must not leave the package half-configured. The
+    # service's notify readiness (and any startup failure) remains visible to
+    # systemd and the provisioning tool after this job has been queued.
+    systemctl try-restart --no-block nocert-sentinel
 else
     echo "Note: systemd not running, skipping systemd integration."
 fi

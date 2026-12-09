@@ -33,9 +33,9 @@ type Config struct {
 
 	AllowFilesystemScan *bool `yaml:"allow_filesystem_scan"`
 
-	// Set to false to forbid the sentinel from connecting to any local service,
-	// even if the backend requests a local_scan - the operator's kill switch for
-	// host-local probing.
+	// Set to false to forbid TLS probes to this host, including network_scan
+	// targets and hostnames resolving to a local interface. Management traffic
+	// (backend, configured Kubernetes APIs and DNS) keeps its own controls.
 	AllowLocalScan *bool `yaml:"allow_local_scan"`
 
 	// Set to false to forbid the sentinel from talking to any Kubernetes API

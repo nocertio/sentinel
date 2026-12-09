@@ -80,24 +80,28 @@ type Sentinel struct {
 	// Kubernetes connector
 	kubeScanner *kubernetes.Scanner
 
-	// batchTimeout is how long collectAndPushNetwork waits before flushing a
-	// batch (or, when it has nothing to flush, sending a presence heartbeat).
+	// batchTimeout bounds network batch waits and presence heartbeat intervals
+	// during quiet network or Kubernetes scans.
 	// Zero falls back to the batchTimeout const; overridable in tests.
 	batchTimeout time.Duration
 
 	// credentialFailures counts consecutive polls the backend rejected. Owned by
 	// the poll loop, so it needs no lock.
 	credentialFailures int
+	// Owned by the polling loop; readiness follows a verified backend response.
+	ready bool
 	// Sweep progress is owned by the poll loop, not the scanner workers.
 	sweep            *networkSweep
 	checkpointFailed bool
 }
 
 func New(cfg *config.Config, logger *slog.Logger) *Sentinel {
+	networkScanner := scanner.New(logger)
+	networkScanner.SetAllowLocalScan(cfg.AllowLocalScan == nil || *cfg.AllowLocalScan)
 	return &Sentinel{
 		cfg:          cfg,
 		store:        keystore.NewStore(cfg.KeyFile),
-		scanner:      scanner.New(logger),
+		scanner:      networkScanner,
 		fsScanner:    filesystem.NewScanner(),
 		kubeScanner:  kubernetes.NewScanner(logger),
 		logger:       logger,
@@ -118,11 +122,11 @@ func (s *Sentinel) Run(ctx context.Context, registerToken string) error {
 
 	privKey, err := kf.PrivateKeyBytes()
 	if err != nil {
-		return fmt.Errorf("loading private key: %w", err)
+		return fmt.Errorf("%w: loading private key: %w", ErrSetupRequired, err)
 	}
 	signingPub, err := kf.SigningPublicKeyBytes()
 	if err != nil {
-		return fmt.Errorf("loading backend signing public key: %w", err)
+		return fmt.Errorf("%w: loading backend signing public key: %w", ErrSetupRequired, err)
 	}
 
 	s.client = transport.NewClient(s.cfg.ServerURL, kf.SentinelID, kf.KeyID, privKey, signingPub, kf.SigningKeyID, version.Version, s.logger)
@@ -179,17 +183,21 @@ func (s *Sentinel) EnrollOnce(ctx context.Context, token string) error {
 	return err
 }
 
+// ErrSetupRequired marks local credentials that cannot recover by restarting.
+var ErrSetupRequired = errors.New("correct enrollment/configuration and restart the service")
+
 // ErrTokenRequired is returned on a first run with no enrollment token.
-var ErrTokenRequired = fmt.Errorf("registration token is required for first run")
+var ErrTokenRequired = fmt.Errorf("registration token is required: %w", ErrSetupRequired)
 
 // ensureRegistered returns the durable identity for service start-up: the
 // existing key when present, otherwise a fresh first-run registration with the
-// token. It never REPLACES an existing key - replacing is EnrollOnce's job.
+// token. A foreign machine-id requires a new enrollment; failure preserves
+// the copied file but never authorizes its use on this host.
 func (s *Sentinel) ensureRegistered(ctx context.Context, token string) (*keystore.KeyFile, error) {
 	if s.store.Exists() {
 		kf, err := s.store.Load()
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", ErrSetupRequired, err)
 		}
 		if s.machineID != "" && kf.MachineID != "" && kf.MachineID != s.machineID {
 			s.logger.Warn("key file belongs to a different machine; re-enrollment required")
@@ -248,7 +256,9 @@ func (s *Sentinel) registerWithToken(ctx context.Context, token string) (*keysto
 	}
 
 	if err := s.store.Save(kf); err != nil {
-		return nil, fmt.Errorf("saving key file: %w", err)
+		// Registration may already have committed on the backend. Restarting
+		// with another key would create another identity without fixing storage.
+		return nil, fmt.Errorf("%w: saving key file: %w", ErrSetupRequired, err)
 	}
 
 	s.logger.Info("registration successful", "sentinel_id", resp.SentinelID, "key_id", resp.KeyID)
@@ -340,6 +350,13 @@ func (s *Sentinel) pollOnce(ctx context.Context) error {
 	}
 
 	s.applyConfig(resp.Config)
+	if !s.ready {
+		if err := notifyReady(); err != nil {
+			s.logger.Warn("could not notify service readiness", "error", err)
+		} else {
+			s.ready = true
+		}
+	}
 
 	for _, task := range resp.Tasks {
 		if err := ctx.Err(); err != nil {
@@ -605,7 +622,32 @@ func (s *Sentinel) triggerKubernetesScan(ctx context.Context, taskID string) {
 	s.logger.Info("starting kubernetes scan", "clusters", len(clusters))
 	sweepCtx, cancel := context.WithTimeout(ctx, kubernetesSweepTimeout)
 	defer cancel()
+	// Sweeps stay synchronous and bounded, but may outlast the backend's
+	// presence window. Keep one heartbeat loop per active sweep and join it
+	// before completion. Cancel outstanding heartbeat I/O before sending the
+	// final reconciliation report; heartbeat failures do not stop the sweep.
+	heartbeatCtx, stopHeartbeats := context.WithCancel(sweepCtx)
+	heartbeatsDone := make(chan struct{})
+	interval := s.batchTimeout
+	if interval <= 0 {
+		interval = batchTimeout
+	}
+	go func() {
+		defer close(heartbeatsDone)
+		timer := time.NewTicker(interval)
+		defer timer.Stop()
+		for {
+			select {
+			case <-heartbeatCtx.Done():
+				return
+			case <-timer.C:
+				s.sendHeartbeat(heartbeatCtx, taskID)
+			}
+		}
+	}()
 	result := s.kubeScanner.Sweep(sweepCtx, clusters, opts)
+	stopHeartbeats()
+	<-heartbeatsDone
 	if result.Truncated {
 		s.logger.Warn("kubernetes sweep truncated at a hard cap; some certificates went unreported",
 			"task_id", taskID, "reported_certs", len(result.Certificates))
