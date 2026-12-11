@@ -16,7 +16,7 @@ func (s *Sentinel) keyRotationLoop(ctx context.Context) error {
 	for waitForRotation(ctx, delay) {
 		kf, err := s.store.Load()
 		retry := err != nil
-		if err == nil && kf.NeedsRotation(s.cfg.KeyRotationMargin) {
+		if err == nil && kf.NeedsRotation(s.cfg.KeyRotationMargin) && s.ownsIdentity() {
 			if first && !waitForRotation(ctx, rotationStartupDelay(s.cfg.KeyRotationCheckInterval, kf.KeyExpiresAt)) {
 				return nil
 			}
@@ -99,6 +99,15 @@ func (s *Sentinel) rotateKey(ctx context.Context, kf *keystore.KeyFile) (bool, e
 		return transport.Retryable(err), err
 	}
 	rotated.KeyID, rotated.KeyExpiresAt = resp.KeyID, resp.KeyExpiresAt
+	s.keyFileMu.Lock()
+	defer s.keyFileMu.Unlock()
+	current, err := s.store.Load()
+	if err != nil {
+		return true, err
+	}
+	if current.SentinelID != kf.SentinelID {
+		return false, errors.New("the sentinel identity changed during key rotation")
+	}
 	if err := s.store.Save(&rotated); err != nil {
 		return true, err
 	}

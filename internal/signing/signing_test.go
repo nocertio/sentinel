@@ -77,20 +77,37 @@ func TestVerifyResponse_RejectsMissingSignatureInput(t *testing.T) {
 	}
 }
 
-func TestNonceFromRequest_ReturnsStampedNonce(t *testing.T) {
+func TestResponseTagForRequest_BindsSigningKeyAndNonce(t *testing.T) {
 	priv := seedKey(0x33)
-	req, err := http.NewRequest("POST", "https://nocert.local/foo", bytes.NewReader([]byte(`{}`)))
-	if err != nil {
-		t.Fatalf("request: %v", err)
+	tagFor := func(keyID string) (string, *httpsig.Details) {
+		req, err := http.NewRequest("POST", "https://nocert.local/foo", bytes.NewReader([]byte(`{}`)))
+		if err != nil {
+			t.Fatalf("request: %v", err)
+		}
+		if err := SignRequest(req, []byte(`{}`), priv, keyID); err != nil {
+			t.Fatalf("SignRequest: %v", err)
+		}
+		tag, err := ResponseTagForRequest(req)
+		if err != nil {
+			t.Fatalf("ResponseTagForRequest: %v", err)
+		}
+		details, err := httpsig.RequestDetails(req)
+		if err != nil {
+			t.Fatalf("RequestDetails: %v", err)
+		}
+		return tag, details
 	}
-	if err := SignRequest(req, []byte(`{}`), priv, "test-key"); err != nil {
-		t.Fatalf("SignRequest: %v", err)
+	tag, details := tagFor("test-key")
+	if len(details.Nonce) != 32 {
+		t.Errorf("expected 32-char hex nonce, got %q", details.Nonce)
 	}
-	nonce, err := NonceFromRequest(req)
-	if err != nil {
-		t.Fatalf("NonceFromRequest: %v", err)
+	if want := httpsig.BoundResponseTag("test-key", details.Nonce); tag != want {
+		t.Errorf("tag = %q, want the binding of the signing key and nonce %q", tag, want)
 	}
-	if len(nonce) != 32 {
-		t.Errorf("expected 32-char hex nonce, got %q (len %d)", nonce, len(nonce))
+	if tag == details.Nonce {
+		t.Error("tag must not be the plain nonce")
+	}
+	if other, _ := tagFor("other-key"); other == tag {
+		t.Error("two requests got the same tag")
 	}
 }

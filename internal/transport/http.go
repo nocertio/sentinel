@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"strconv"
 	"sync"
 	"time"
@@ -21,11 +22,9 @@ import (
 	"nocert.io/sentinel/internal/signing"
 )
 
-// errTransient marks a network-level failure (send failed, body read failed)
-// that a report send MAY retry. It deliberately does NOT cover response-signature
-// / digest verification failures: those mean the backend received the report but
-// the response was unverifiable (misconfig or tampering), so re-delivering would
-// amplify a security anomaly rather than recover from a blip.
+// errTransient marks a failure a request MAY retry: a network failure, or a
+// 402/409 the backend did not sign. A 2xx that fails verification is not
+// transient: re-delivering an unverifiable exchange would amplify an anomaly.
 var errTransient = errors.New("transient transport error")
 
 // ErrCredentialsRejected marks a 401 or 403: the backend refused the identity we
@@ -33,6 +32,12 @@ var errTransient = errors.New("transient transport error")
 // or expired, sentinel deactivated, clock too far off) and needs a human, so the
 // poll loop uses it to tell an actionable failure from a passing blip.
 var ErrCredentialsRejected = errors.New("backend rejected the sentinel credentials")
+
+// ErrPlanLimit comes only from a signed 402 on a separation.
+var ErrPlanLimit = errors.New("backend refused: plan limit reached")
+
+// ErrInstanceNotActive comes only from a signed 409.
+var ErrInstanceNotActive = errors.New("backend refused: this process does not own the sentinel identity")
 
 // HTTPError carries status and bounded retry guidance without reflecting a
 // proxy response body into retry logs.
@@ -132,6 +137,8 @@ type Client struct {
 	retryNotBefore time.Time
 	httpClient     *http.Client
 	logger         *slog.Logger
+	process        ProcessIdentity
+	onSigned       func()
 }
 
 func is2xx(status int) bool {
@@ -143,8 +150,8 @@ func is2xx(status int) bool {
 // signatures (mirrors the backend's configured signing key id). Pass empty
 // to fall back to keystore.DefaultSigningKeyID. version is the agent's own
 // build version, sent as the advisory X-Sentinel-Version header on every
-// signed request; empty omits the header.
-func NewClient(baseURL, sentinelID, keyID string, privateKey ed25519.PrivateKey, signingPubKey ed25519.PublicKey, signingKeyID string, version string, logger *slog.Logger) *Client {
+// signed request; empty omits the header. process goes in the signed query.
+func NewClient(baseURL, sentinelID, keyID string, privateKey ed25519.PrivateKey, signingPubKey ed25519.PublicKey, signingKeyID string, version string, process ProcessIdentity, logger *slog.Logger) *Client {
 	return &Client{
 		baseURL:       baseURL,
 		sentinelID:    sentinelID,
@@ -155,7 +162,15 @@ func NewClient(baseURL, sentinelID, keyID string, privateKey ed25519.PrivateKey,
 		version:       version,
 		httpClient:    &http.Client{Timeout: httpClientTimeout, Transport: sharedTransport, CheckRedirect: noRedirect},
 		logger:        logger,
+		process:       process,
 	}
+}
+
+// OnSignedResponse runs f after each response the backend signed, whatever its status.
+func (c *Client) OnSignedResponse(f func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onSigned = f
 }
 
 // UpdateCredentials replaces the signing credentials after key rotation.
@@ -216,11 +231,14 @@ type RegisterRequest = commonsentinel.RegisterRequest
 // RegisterResponse is the server's response to registration.
 type RegisterResponse = commonsentinel.RegisterResponse
 
+// SeparateRequest is the body for POST /sentinels/separate.
+type SeparateRequest = commonsentinel.SeparateRequest
+
 // GetTasks polls the server for pending tasks (also acts as heartbeat).
 func (c *Client) GetTasks(ctx context.Context) (*TasksResponse, error) {
 	path := fmt.Sprintf("/api/v1/sentinels/%s/tasks", c.sentinelID)
 
-	resp, body, err := c.doSigned(ctx, http.MethodGet, path, nil)
+	resp, body, _, err := c.doSigned(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -251,18 +269,40 @@ func (c *Client) PostReport(ctx context.Context, report *ReportRequest) error {
 	if err != nil {
 		return fmt.Errorf("marshaling report: %w", err)
 	}
+	_, err = c.postWithRetry(ctx, path, payload, false)
+	return err
+}
 
+// Separate requests a new identity in the same organization, retried like a report.
+func (c *Client) Separate(ctx context.Context, req SeparateRequest) (*RegisterResponse, error) {
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("marshaling separate request: %w", err)
+	}
+	body, err := c.postWithRetry(ctx, "/api/v1/sentinels/separate", payload, true)
+	if err != nil {
+		return nil, err
+	}
+	var result RegisterResponse
+	if err := json.Unmarshal(body, &result); err != nil {
+		return nil, fmt.Errorf("parsing separate response: %w", err)
+	}
+	return &result, nil
+}
+
+// postWithRetry treats a signed 402 as a plan limit only when separating.
+func (c *Client) postWithRetry(ctx context.Context, path string, payload []byte, separating bool) ([]byte, error) {
 	var lastErr error
 	var retryAfter time.Duration
 	for attempt := 0; attempt < reportMaxAttempts; attempt++ {
 		if attempt > 0 {
 			if err := sleepCtx(ctx, retryDelay(attempt, retryAfter)); err != nil {
-				return err // context cancelled/expired between attempts
+				return nil, err // context cancelled/expired between attempts
 			}
 		}
 		retryAfter = 0
 
-		resp, _, err := c.doSigned(ctx, http.MethodPost, path, payload)
+		resp, body, signed, err := c.doSigned(ctx, http.MethodPost, path, payload)
 		if err != nil {
 			// Retry only genuine network blips; a signing or response-verification
 			// failure is permanent (and re-delivering an unverifiable exchange is
@@ -271,19 +311,33 @@ func (c *Client) PostReport(ctx context.Context, report *ReportRequest) error {
 				lastErr = err
 				continue
 			}
-			return err
+			return nil, err
 		}
 		if is2xx(resp.StatusCode) {
-			return nil
+			return body, nil
 		}
-		statusErr := responseError(resp)
+		statusErr := statusError(resp, signed, separating)
 		if !Retryable(statusErr) {
-			return statusErr
+			return nil, statusErr
 		}
 		lastErr = statusErr
-		retryAfter = statusErr.RetryAfter
+		retryAfter = responseError(resp).RetryAfter
 	}
-	return fmt.Errorf("report failed after %d attempts: %w", reportMaxAttempts, lastErr)
+	return nil, fmt.Errorf("request failed after %d attempts: %w", reportMaxAttempts, lastErr)
+}
+
+// statusError trusts a 402 or 409 only when the backend signed it; one from a
+// proxy or WAF is transient.
+func statusError(resp *http.Response, signed, separating bool) error {
+	switch {
+	case signed && separating && resp.StatusCode == http.StatusPaymentRequired:
+		return ErrPlanLimit
+	case signed && resp.StatusCode == http.StatusConflict:
+		return ErrInstanceNotActive
+	case !signed && (resp.StatusCode == http.StatusPaymentRequired || resp.StatusCode == http.StatusConflict):
+		return errors.Join(errTransient, responseError(resp))
+	}
+	return responseError(resp)
 }
 
 // retryDelay is the wait before the given attempt (attempt >= 1). It honors a
@@ -351,12 +405,12 @@ func (c *Client) RotateKey(ctx context.Context, newPubKeyB64 string) (*RotateRes
 		return nil, fmt.Errorf("marshaling rotate request: %w", err)
 	}
 
-	resp, body, err := c.doSigned(ctx, http.MethodPost, path, payload)
+	resp, body, signed, err := c.doSigned(ctx, http.MethodPost, path, payload)
 	if err != nil {
 		return nil, err
 	}
 	if !is2xx(resp.StatusCode) {
-		return nil, responseError(resp)
+		return nil, statusError(resp, signed, false)
 	}
 
 	var result RotateResponse
@@ -416,13 +470,14 @@ func Register(ctx context.Context, serverURL, token string, regReq RegisterReque
 }
 
 // doSigned signs (RFC 9421), sends the request and verifies the response
-// signature. A non-2xx response is UNVERIFIED: callers must act on the status
-// code and bounded Retry-After only, never treat its contents as authenticated data.
-func (c *Client) doSigned(ctx context.Context, method, path string, body []byte) (*http.Response, []byte, error) {
+// signature. A non-2xx response is never authenticated data: callers act on its
+// status and bounded Retry-After only. signed reports a valid backend signature
+// on a non-2xx response.
+func (c *Client) doSigned(ctx context.Context, method, path string, body []byte) (*http.Response, []byte, bool, error) {
 	// The cooldown also covers a new call after the last report attempt failed.
 	// Wait before signing, otherwise a long Retry-After could age the signature.
 	if err := c.waitForBackend(ctx); err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 
 	c.mu.RLock()
@@ -431,17 +486,21 @@ func (c *Client) doSigned(ctx context.Context, method, path string, body []byte)
 	privateKey := c.privateKey
 	signingPub := c.signingPubKey
 	signingKeyID := c.signingKeyID
+	onSigned := c.onSigned
 	c.mu.RUnlock()
 
-	url := baseURL + path
+	requestURL := baseURL + path + "?" + url.Values{
+		commonsentinel.InstanceQueryParam: {c.process.Instance},
+		commonsentinel.BootQueryParam:     {c.process.Boot},
+	}.Encode()
 
 	var bodyReader io.Reader
 	if body != nil {
 		bodyReader = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, url, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, requestURL, bodyReader)
 	if err != nil {
-		return nil, nil, fmt.Errorf("creating request: %w", err)
+		return nil, nil, false, fmt.Errorf("creating request: %w", err)
 	}
 	if len(body) > 0 {
 		req.Header.Set("Content-Type", "application/json")
@@ -455,36 +514,43 @@ func (c *Client) doSigned(ctx context.Context, method, path string, body []byte)
 	}
 
 	if err := signing.SignRequest(req, body, privateKey, keyID); err != nil {
-		return nil, nil, fmt.Errorf("signing request: %w", err)
+		return nil, nil, false, fmt.Errorf("signing request: %w", err)
 	}
 
-	ourNonce, err := signing.NonceFromRequest(req)
+	expectedTag, err := signing.ResponseTagForRequest(req)
 	if err != nil {
-		return nil, nil, fmt.Errorf("extracting request nonce: %w", err)
+		return nil, nil, false, fmt.Errorf("deriving the expected response tag: %w", err)
 	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, nil, fmt.Errorf("sending request: %w", errors.Join(errTransient, err))
+		return nil, nil, false, fmt.Errorf("sending request: %w", errors.Join(errTransient, err))
 	}
 	defer func(body io.ReadCloser) { _ = body.Close() }(resp.Body)
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		return nil, nil, fmt.Errorf("reading response body: %w", errors.Join(errTransient, err))
+		return nil, nil, false, fmt.Errorf("reading response body: %w", errors.Join(errTransient, err))
 	}
 
-	// Only 2xx responses are signed; unsigned 4xx/5xx (rate-limiter, proxy) would
-	// otherwise be misreported as "signature invalid".
+	// An unsigned 4xx/5xx (rate limiter, proxy) is not an invalid signature.
+	signed := false
+	if !is2xx(resp.StatusCode) && resp.Header.Get("Signature") != "" {
+		signed = resp.Header.Get("Content-Digest") == httpsig.ContentDigest(respBody) &&
+			signing.VerifyResponse(resp, expectedTag, signingPub, signingKeyID) == nil
+	}
 	if is2xx(resp.StatusCode) {
 		// The signature covers the Content-Digest value only; recompute it from the
 		// received bytes to catch a tampered body.
 		if resp.Header.Get("Content-Digest") != httpsig.ContentDigest(respBody) {
-			return nil, nil, fmt.Errorf("response content digest mismatch")
+			return nil, nil, false, fmt.Errorf("response content digest mismatch")
 		}
-		if err := signing.VerifyResponse(resp, ourNonce, signingPub, signingKeyID); err != nil {
-			return nil, nil, fmt.Errorf("response signature invalid: %w", err)
+		if err := signing.VerifyResponse(resp, expectedTag, signingPub, signingKeyID); err != nil {
+			return nil, nil, false, fmt.Errorf("response signature invalid: %w", err)
 		}
+	}
+	if (signed || is2xx(resp.StatusCode)) && onSigned != nil {
+		onSigned()
 	}
 
 	if delay := responseError(resp).RetryAfter; delay > 0 {
@@ -499,7 +565,7 @@ func (c *Client) doSigned(ctx context.Context, method, path string, body []byte)
 	// Hand back a consumable body regardless of the path taken above.
 	resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
-	return resp, respBody, nil
+	return resp, respBody, signed, nil
 }
 
 func (c *Client) waitForBackend(ctx context.Context) error {

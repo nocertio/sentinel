@@ -97,7 +97,7 @@ func TestPollingRecoversFromRateLimitAndUnavailable(t *testing.T) {
 			return
 		}
 		body, _ := json.Marshal(transport.TasksResponse{Config: transport.SentinelConfig{Ports: []int{443}}, Tasks: []transport.TaskResponse{}})
-		digest, input, sig := httpsig.SignResponse(200, body, details.Nonce, testBackendSigningKey(), testBackendSigningKeyID)
+		digest, input, sig := httpsig.SignResponse(200, body, httpsig.BoundResponseTag(details.KeyID, details.Nonce), testBackendSigningKey(), testBackendSigningKeyID)
 		w.Header().Set("Content-Digest", digest)
 		w.Header().Set("Signature-Input", input)
 		w.Header().Set("Signature", sig)
@@ -109,7 +109,7 @@ func TestPollingRecoversFromRateLimitAndUnavailable(t *testing.T) {
 	defer srv.Close()
 	s := newTestSentinel(true)
 	s.cfg.PollingInterval = 20 * time.Millisecond
-	s.client = transport.NewClient(srv.URL, "agent", "agent-key", agentKey, testBackendSigningKey().Public().(ed25519.PublicKey), testBackendSigningKeyID, "test", s.logger)
+	s.client = transport.NewClient(srv.URL, "agent", "agent-key", agentKey, testBackendSigningKey().Public().(ed25519.PublicKey), testBackendSigningKeyID, "test", transport.NewProcessIdentity(""), s.logger)
 	done := make(chan error, 1)
 	go func() { done <- s.pollLoop(ctx) }()
 	select {

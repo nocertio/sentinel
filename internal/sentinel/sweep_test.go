@@ -251,7 +251,7 @@ func TestSweepPollsAndDispatchesBetweenSilentBatches(t *testing.T) {
 			w.WriteHeader(400)
 			return
 		}
-		digest, input, sig := httpsig.SignResponse(200, body, details.Nonce, testBackendSigningKey(), testBackendSigningKeyID)
+		digest, input, sig := httpsig.SignResponse(200, body, httpsig.BoundResponseTag(details.KeyID, details.Nonce), testBackendSigningKey(), testBackendSigningKeyID)
 		w.Header().Set("Content-Digest", digest)
 		w.Header().Set("Signature-Input", input)
 		w.Header().Set("Signature", sig)

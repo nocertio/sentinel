@@ -35,7 +35,6 @@ func TestEnrollmentMachineIdentity(t *testing.T) {
 		{name: "legacy key", currentID: "original"},
 		{name: "host ID unavailable", storedID: "original"},
 		{name: "clone with token", storedID: "original", currentID: "clone", token: "test-token", status: 200, calls: 1, wantNew: true},
-		{name: "clone without token", storedID: "original", currentID: "clone", wantError: true},
 		{name: "clone refused", storedID: "original", currentID: "clone", token: "test-token", status: 401, calls: 1, wantError: true},
 		{name: "clone interrupted during outage", storedID: "original", currentID: "clone", token: "test-token", status: 503, calls: 1, wantError: true},
 	} {

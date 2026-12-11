@@ -62,7 +62,7 @@ func deliverySentinel(t *testing.T, handler http.HandlerFunc) *Sentinel {
 	s := newTestSentinel(true)
 	s.logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	s.cfg.PollingInterval = 10 * time.Millisecond
-	s.client = transport.NewClient(server.URL, "agent", "key", key, testBackendSigningKey().Public().(ed25519.PublicKey), testBackendSigningKeyID, "test", s.logger)
+	s.client = transport.NewClient(server.URL, "agent", "key", key, testBackendSigningKey().Public().(ed25519.PublicKey), testBackendSigningKeyID, "test", transport.NewProcessIdentity(""), s.logger)
 	return s
 }
 
@@ -80,7 +80,7 @@ func deliveryReply(t *testing.T, w http.ResponseWriter, r *http.Request, value a
 		w.WriteHeader(400)
 		return
 	}
-	digest, input, signature := httpsig.SignResponse(200, body, details.Nonce, testBackendSigningKey(), testBackendSigningKeyID)
+	digest, input, signature := httpsig.SignResponse(200, body, httpsig.BoundResponseTag(details.KeyID, details.Nonce), testBackendSigningKey(), testBackendSigningKeyID)
 	w.Header().Set("Content-Digest", digest)
 	w.Header().Set("Signature-Input", input)
 	w.Header().Set("Signature", signature)

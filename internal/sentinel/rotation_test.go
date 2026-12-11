@@ -33,6 +33,8 @@ type rotationBackend struct {
 	arrivals []time.Time
 	nonces   map[string]bool
 	requests []string
+	// beforeReply runs once the rotation is accepted, before the answer leaves.
+	beforeReply func()
 }
 
 func rotationAgent(t *testing.T, steps ...string) (*Sentinel, *keystore.KeyFile, *rotationBackend) {
@@ -87,6 +89,9 @@ func rotationAgent(t *testing.T, steps ...string) (*Sentinel, *keystore.KeyFile,
 			w.WriteHeader(status)
 			_, _ = io.WriteString(w, "untrusted proxy diagnostic\n"+strings.Repeat("x", 4096))
 			return
+		case "409":
+			signedReply(t, w, r, http.StatusConflict, map[string]string{"error": "this process does not own the sentinel identity"})
+			return
 		}
 		var payload transport.RotateRequest
 		if err := json.Unmarshal(body, &payload); err != nil {
@@ -112,8 +117,11 @@ func rotationAgent(t *testing.T, steps ...string) (*Sentinel, *keystore.KeyFile,
 			_ = conn.Close()
 			return
 		}
+		if b.beforeReply != nil {
+			b.beforeReply()
+		}
 		reply, _ := json.Marshal(transport.RotateResponse{KeyID: keyID, KeyExpiresAt: time.Now().Add(30 * 24 * time.Hour)})
-		digest, input, signature := httpsig.SignResponse(200, reply, details.Nonce, testBackendSigningKey(), testBackendSigningKeyID)
+		digest, input, signature := httpsig.SignResponse(200, reply, httpsig.BoundResponseTag(details.KeyID, details.Nonce), testBackendSigningKey(), testBackendSigningKeyID)
 		w.Header().Set("Content-Digest", digest)
 		w.Header().Set("Signature-Input", input)
 		w.Header().Set("Signature", signature)
@@ -125,7 +133,7 @@ func rotationAgent(t *testing.T, steps ...string) (*Sentinel, *keystore.KeyFile,
 	t.Cleanup(srv.Close)
 	s := New(&config.Config{ServerURL: srv.URL, KeyFile: filepath.Join(t.TempDir(), "key.json"), KeyRotationCheckInterval: 6 * time.Hour, KeyRotationMargin: 5 * 24 * time.Hour}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	require.NoError(t, s.store.Save(kf))
-	s.client = transport.NewClient(srv.URL, kf.SentinelID, kf.KeyID, key, testBackendSigningKey().Public().(ed25519.PublicKey), testBackendSigningKeyID, "test", s.logger)
+	s.client = transport.NewClient(srv.URL, kf.SentinelID, kf.KeyID, key, testBackendSigningKey().Public().(ed25519.PublicKey), testBackendSigningKeyID, "test", transport.NewProcessIdentity(""), s.logger)
 	return s, kf, b
 }
 
@@ -221,7 +229,7 @@ func TestRotationSaveFailureKeepsHeldIdentity(t *testing.T) {
 }
 
 func TestRejectedRotationKeepsIdentity(t *testing.T) {
-	for _, step := range []string{"403", "invalid signature"} {
+	for _, step := range []string{"403", "invalid signature", "409"} {
 		t.Run(step, func(t *testing.T) {
 			s, kf, _ := rotationAgent(t, step)
 			original := *kf
@@ -234,6 +242,25 @@ func TestRejectedRotationKeepsIdentity(t *testing.T) {
 			require.Equal(t, original, *saved)
 		})
 	}
+}
+
+// A separation that completes while a rotation is in flight owns the key file:
+// the rotation must not overwrite the new identity with the old one's key.
+func TestRotationKeepsIdentitySavedBySeparation(t *testing.T) {
+	s, kf, b := rotationAgent(t)
+	original := *kf
+	separated := *kf
+	separated.SentinelID, separated.KeyID = "separated", "separated-key"
+	b.beforeReply = func() { require.NoError(t, s.store.Save(&separated)) }
+
+	retry, err := s.rotateKey(t.Context(), kf)
+
+	require.Error(t, err)
+	require.False(t, retry)
+	require.Equal(t, original, *kf)
+	saved, err := s.store.Load()
+	require.NoError(t, err)
+	require.Equal(t, separated, *saved)
 }
 
 func TestRotationCheckSchedule(t *testing.T) {

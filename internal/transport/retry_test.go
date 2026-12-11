@@ -24,7 +24,7 @@ func TestReportHonorsRetryAfterAndResigns(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		agentKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, 32))
 		serverKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, 32))
-		c := NewClient("https://backend.invalid", "agent", "agent-key", agentKey, serverKey.Public().(ed25519.PublicKey), "server-key", "test", slog.Default())
+		c := NewClient("https://backend.invalid", "agent", "agent-key", agentKey, serverKey.Public().(ed25519.PublicKey), "server-key", "test", testProcess, slog.Default())
 		var arrivals, notBefore []time.Time
 		nonces := map[string]bool{}
 		c.httpClient.Transport = retryRoundTripper(func(r *http.Request) (*http.Response, error) {
@@ -62,7 +62,7 @@ func TestReportHonorsRetryAfterAndResigns(t *testing.T) {
 			default:
 				response.StatusCode = 202
 				reply := []byte(`{"accepted":true}`)
-				digest, input, sig := httpsig.SignResponse(202, reply, details.Nonce, serverKey, "server-key")
+				digest, input, sig := httpsig.SignResponse(202, reply, httpsig.BoundResponseTag(details.KeyID, details.Nonce), serverKey, "server-key")
 				response.Header.Set("Content-Digest", digest)
 				response.Header.Set("Signature-Input", input)
 				response.Header.Set("Signature", sig)
@@ -87,7 +87,7 @@ func TestReportHonorsRetryAfterAndResigns(t *testing.T) {
 func TestReportRetryAfterCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		key := ed25519.NewKeyFromSeed(make([]byte, 32))
-		c := NewClient("https://backend.invalid", "agent", "key", key, key.Public().(ed25519.PublicKey), "key", "test", slog.Default())
+		c := NewClient("https://backend.invalid", "agent", "key", key, key.Public().(ed25519.PublicKey), "key", "test", testProcess, slog.Default())
 		calls := 0
 		c.httpClient.Transport = retryRoundTripper(func(r *http.Request) (*http.Response, error) {
 			calls++
@@ -143,7 +143,7 @@ func TestRetryAfterSurvivesExhaustedReportAttempts(t *testing.T) {
 	t.Cleanup(func() { reportMaxAttempts = old })
 	synctest.Test(t, func(t *testing.T) {
 		key := ed25519.NewKeyFromSeed(make([]byte, 32))
-		c := NewClient("https://backend.invalid", "agent", "key", key, key.Public().(ed25519.PublicKey), "key", "test", slog.Default())
+		c := NewClient("https://backend.invalid", "agent", "key", key, key.Public().(ed25519.PublicKey), "key", "test", testProcess, slog.Default())
 		calls := 0
 		started := time.Now()
 		c.httpClient.Transport = retryRoundTripper(func(r *http.Request) (*http.Response, error) {
