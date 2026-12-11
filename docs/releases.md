@@ -2,7 +2,7 @@
 
 The source includes a GoReleaser configuration for Linux amd64/arm64 binaries,
 tar archives, Debian packages, a source archive, SPDX SBOMs and SHA-256 sums.
-Use Go 1.27.4, GoReleaser 2.15.4, Syft 1.54.1 and Python 3. This configuration does not
+Use Go 1.27.5, GoReleaser 2.15.4, Syft 1.54.1 and Python 3. This configuration does not
 publish to any repository, registry or release service.
 
 For an unsigned local candidate:

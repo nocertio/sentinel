@@ -5,7 +5,8 @@
 // Requests cover ("@method" "@target-uri" "@authority" "content-digest") with
 // params created, nonce, alg, keyid. Responses cover ("@status" "content-digest")
 // with params created, alg, tag, keyid, where tag binds the response to the
-// request's nonce. The signature label is always "sig1".
+// request it answers: its nonce, or BoundResponseTag of its keyid and nonce.
+// The signature label is always "sig1".
 package httpsig
 
 import (
@@ -13,6 +14,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"net/http"
@@ -116,25 +118,41 @@ func VerifyRequest(req *http.Request, pub ed25519.PublicKey, keyID string, schem
 	return nil
 }
 
+// BoundResponseTag returns the response tag that binds a response to both the
+// key and the nonce of the request it answers. The nonce alone is not enough:
+// with one backend key for every sentinel, a response obtained with another
+// key and a copied nonce would verify too. The result is lowercase hex.
+func BoundResponseTag(requestKeyID, requestNonce string) string {
+	h := sha256.New()
+	h.Write([]byte("nocert-response-tag-v1"))
+	for _, v := range []string{requestKeyID, requestNonce} {
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(len(v)))
+		h.Write(n[:])
+		h.Write([]byte(v))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // SignResponse returns the Content-Digest, Signature-Input and Signature header
 // values for a response with the given status and body, signed by priv under
-// keyID. When requestNonce is non-empty the response is bound to it via the tag
-// parameter. The caller writes the three headers (kept separate so it can commit
-// them atomically).
-func SignResponse(statusCode int, body []byte, requestNonce string, priv ed25519.PrivateKey, keyID string) (digest, sigInput, signature string) {
+// keyID. A non-empty tag binds the response to its request: the request nonce,
+// or BoundResponseTag of the request keyid and nonce. The caller writes the
+// three headers (kept separate so it can commit them atomically).
+func SignResponse(statusCode int, body []byte, tag string, priv ed25519.PrivateKey, keyID string) (digest, sigInput, signature string) {
 	digest = ContentDigest(body)
 	created := time.Now().Unix()
-	params := serializeParams(ResponseComponents, created, "", algEd25519, requestNonce, keyID)
+	params := serializeParams(ResponseComponents, created, "", algEd25519, tag, keyID)
 	base := responseBase(statusCode, digest, params)
 	sig := ed25519.Sign(priv, []byte(base))
 	return digest, Label + "=" + params, Label + "=:" + base64.StdEncoding.EncodeToString(sig) + ":"
 }
 
 // VerifyResponse checks the signature on resp against pub, requiring the keyid to
-// equal keyID and the tag parameter to equal requestNonce (binding the response
-// to the request that produced requestNonce).
+// equal keyID and the tag parameter to equal tag, the value the request expects
+// (its nonce, or BoundResponseTag of its keyid and nonce).
 // The caller must also compare Content-Digest with the received body.
-func VerifyResponse(resp *http.Response, requestNonce string, pub ed25519.PublicKey, keyID string) error {
+func VerifyResponse(resp *http.Response, tag string, pub ed25519.PublicKey, keyID string) error {
 	if len(pub) != ed25519.PublicKeySize {
 		return fmt.Errorf("invalid public key length")
 	}
@@ -145,8 +163,8 @@ func VerifyResponse(resp *http.Response, requestNonce string, pub ed25519.Public
 	if sig.keyID != keyID {
 		return fmt.Errorf("keyid mismatch")
 	}
-	if sig.tag != requestNonce {
-		return fmt.Errorf("response tag does not match request nonce")
+	if sig.tag != tag {
+		return fmt.Errorf("response tag does not match the request")
 	}
 	if err := sig.checkProfile(ResponseComponents); err != nil {
 		return err

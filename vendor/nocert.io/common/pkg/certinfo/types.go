@@ -102,6 +102,9 @@ type CipherFinding struct {
 // TLSObservation holds TLS connection metadata. JSON tags form a stable
 // contract consumed by downstream tooling.
 type TLSObservation struct {
+	// MultipleSNIs is existing inventory context, not a collector capability.
+	// A merged observation cannot establish a single service's key exchange.
+	MultipleSNIs             bool            `json:"multiple_snis,omitempty"`
 	SNI                      string          `json:"sni,omitempty"`
 	CipherEnumerationSNI     *string         `json:"cipher_enumeration_sni,omitempty"`
 	LastCipherEnumAt         string          `json:"last_cipher_enum_at,omitempty"`

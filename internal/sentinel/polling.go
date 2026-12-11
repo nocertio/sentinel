@@ -3,6 +3,7 @@ package sentinel
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"time"
@@ -40,8 +41,18 @@ func requestDelay(interval time.Duration, failures int, err error) time.Duration
 
 func (s *Sentinel) pollLoop(ctx context.Context) error {
 	failures := 0
+	var stop error
 	poll := func() time.Duration {
 		err := s.pollOnce(ctx)
+		switch {
+		case errors.Is(err, errIdentityReplaced), errors.Is(err, ErrSetupRequired):
+			stop = err
+			return 0
+		case s.verifiedPoll && errors.Is(err, transport.ErrCredentialsRejected):
+			// A copy can get this instance retired; a restart can take the identity back.
+			stop = fmt.Errorf("backend stopped accepting this process: %w", err)
+			return 0
+		}
 		s.trackPollResult(err, "poll failed")
 		if err == nil {
 			failures = 0
@@ -54,11 +65,11 @@ func (s *Sentinel) pollLoop(ctx context.Context) error {
 	// the response/tasks, so a timeout cannot leave a ticker ready for an instant retry.
 	timer := time.NewTimer(poll())
 	defer timer.Stop()
-	for {
+	for stop == nil {
 		if ctx.Err() != nil {
 			return nil
 		}
-		if s.sweep != nil && !time.Now().Before(s.sweep.retryAfter) {
+		if s.sweep != nil && s.ownsIdentity() && !time.Now().Before(s.sweep.retryAfter) {
 			select {
 			case <-timer.C:
 				timer.Reset(poll())
@@ -74,4 +85,5 @@ func (s *Sentinel) pollLoop(ctx context.Context) error {
 			timer.Reset(poll())
 		}
 	}
+	return stop
 }

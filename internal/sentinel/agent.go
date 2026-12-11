@@ -25,6 +25,8 @@ import (
 	"nocert.io/sentinel/internal/version"
 )
 
+const bootIDPath = "/proc/sys/kernel/random/boot_id"
+
 const maxRegisterRetries = 5
 
 // Tests shorten the wait without changing the registration retry policy.
@@ -58,15 +60,20 @@ type Sentinel struct {
 	scanner   *scanner.Scanner
 	logger    *slog.Logger
 	machineID string
+	process   transport.ProcessIdentity
 
 	// HTTP transport client (set after registration)
 	client     *transport.Client
 	sentinelID string
+	// Rotation and separation write the key file from different loops.
+	keyFileMu sync.Mutex
 
 	// Dynamic state (cached scan config)
 	mu         sync.RWMutex
 	scanConfig transport.SentinelConfig
 	hasConfig  bool
+	// Backend verdict from the last poll; empty when this process owns the identity.
+	identity string
 
 	// Prevents concurrent scans (network, filesystem, local and kubernetes are independent).
 	scanning      atomic.Bool
@@ -88,8 +95,11 @@ type Sentinel struct {
 	// credentialFailures counts consecutive polls the backend rejected. Owned by
 	// the poll loop, so it needs no lock.
 	credentialFailures int
-	// Owned by the polling loop; readiness follows a verified backend response.
-	ready bool
+	// Any loop can receive the first signed answer.
+	readyMu sync.Mutex
+	ready   bool
+	// Owned by the polling loop: set once the backend accepted this process.
+	verifiedPoll bool
 	// Sweep progress is owned by the poll loop, not the scanner workers.
 	sweep            *networkSweep
 	checkpointFailed bool
@@ -106,6 +116,7 @@ func New(cfg *config.Config, logger *slog.Logger) *Sentinel {
 		kubeScanner:  kubernetes.NewScanner(logger),
 		logger:       logger,
 		machineID:    keystore.CurrentMachineID(),
+		process:      transport.NewProcessIdentity(bootIDPath),
 		batchTimeout: batchTimeout,
 	}
 }
@@ -117,19 +128,22 @@ func (s *Sentinel) Run(ctx context.Context, registerToken string) error {
 	if err != nil {
 		return fmt.Errorf("registration: %w", err)
 	}
-
-	s.sentinelID = kf.SentinelID
-
-	privKey, err := kf.PrivateKeyBytes()
-	if err != nil {
-		return fmt.Errorf("%w: loading private key: %w", ErrSetupRequired, err)
+	for {
+		err = s.runLoops(ctx, kf)
+		if !errors.Is(err, errIdentityReplaced) {
+			return err
+		}
+		s.setIdentity("")
+		if kf, err = s.store.Load(); err != nil {
+			return fmt.Errorf("%w: %w", ErrSetupRequired, err)
+		}
 	}
-	signingPub, err := kf.SigningPublicKeyBytes()
-	if err != nil {
-		return fmt.Errorf("%w: loading backend signing public key: %w", ErrSetupRequired, err)
-	}
+}
 
-	s.client = transport.NewClient(s.cfg.ServerURL, kf.SentinelID, kf.KeyID, privKey, signingPub, kf.SigningKeyID, version.Version, s.logger)
+func (s *Sentinel) runLoops(ctx context.Context, kf *keystore.KeyFile) error {
+	if err := s.connect(kf); err != nil {
+		return err
+	}
 
 	s.logger.Info("sentinel started",
 		"sentinel_id", kf.SentinelID,
@@ -158,6 +172,36 @@ func (s *Sentinel) Run(ctx context.Context, registerToken string) error {
 		<-errc
 		return err
 	}
+}
+
+func (s *Sentinel) connect(kf *keystore.KeyFile) error {
+	privKey, err := kf.PrivateKeyBytes()
+	if err != nil {
+		return fmt.Errorf("%w: loading private key: %w", ErrSetupRequired, err)
+	}
+	signingPub, err := kf.SigningPublicKeyBytes()
+	if err != nil {
+		return fmt.Errorf("%w: loading backend signing public key: %w", ErrSetupRequired, err)
+	}
+	s.sentinelID = kf.SentinelID
+	s.client = transport.NewClient(s.cfg.ServerURL, kf.SentinelID, kf.KeyID, privKey, signingPub, kf.SigningKeyID, version.Version, s.process, s.logger)
+	s.client.OnSignedResponse(s.markReady)
+	return nil
+}
+
+// markReady runs on any signed answer, a 429 or a refusal included: a process
+// waiting on one must not be killed by the start timeout.
+func (s *Sentinel) markReady() {
+	s.readyMu.Lock()
+	defer s.readyMu.Unlock()
+	if s.ready {
+		return
+	}
+	if err := notifyReady(); err != nil {
+		s.logger.Warn("could not notify service readiness", "error", err)
+		return
+	}
+	s.ready = true
 }
 
 // EnrollOnce registers the sentinel and returns immediately, without starting
@@ -191,8 +235,9 @@ var ErrTokenRequired = fmt.Errorf("registration token is required: %w", ErrSetup
 
 // ensureRegistered returns the durable identity for service start-up: the
 // existing key when present, otherwise a fresh first-run registration with the
-// token. A foreign machine-id requires a new enrollment; failure preserves
-// the copied file but never authorizes its use on this host.
+// token. A foreign machine-id requires a new identity, by enrollment when a
+// token is set, else by separation; failure preserves the copied file but never
+// authorizes its use on this host.
 func (s *Sentinel) ensureRegistered(ctx context.Context, token string) (*keystore.KeyFile, error) {
 	if s.store.Exists() {
 		kf, err := s.store.Load()
@@ -200,12 +245,15 @@ func (s *Sentinel) ensureRegistered(ctx context.Context, token string) (*keystor
 			return nil, fmt.Errorf("%w: %w", ErrSetupRequired, err)
 		}
 		if s.machineID != "" && kf.MachineID != "" && kf.MachineID != s.machineID {
-			s.logger.Warn("key file belongs to a different machine; re-enrollment required")
-			kf, err := s.registerWithToken(ctx, token)
-			if errors.Is(err, ErrTokenRequired) {
-				return nil, fmt.Errorf("cloned host (machine-id changed) needs a re-enrollment token; set NOCERT_ENROLL_TOKEN or enroll_token: %w", err)
+			if token != "" {
+				s.logger.Warn("key file belongs to a different machine; re-enrollment required")
+				return s.registerWithToken(ctx, token)
 			}
-			return kf, err
+			s.logger.Warn("key file belongs to a different machine; requesting a new identity", "sentinel_id", kf.SentinelID)
+			if err := s.connect(kf); err != nil {
+				return nil, err
+			}
+			return s.separate(ctx, commonsentinel.SeparationReasonMachineIDChanged)
 		}
 		s.logger.Info("loaded existing credentials", "sentinel_id", kf.SentinelID)
 		// In-memory only - the key file is the durable identity, so config.yaml
@@ -268,9 +316,9 @@ func (s *Sentinel) registerWithToken(ctx context.Context, token string) (*keysto
 	return kf, nil
 }
 
-func (s *Sentinel) doRegister(ctx context.Context, token, pubKeyB64 string) (*transport.RegisterResponse, error) {
+func (s *Sentinel) registrationRequest(pubKeyB64 string) transport.RegisterRequest {
 	meta := CollectMetadata(s.cfg.ServerURL)
-	regReq := transport.RegisterRequest{
+	return transport.RegisterRequest{
 		PublicKey:        pubKeyB64,
 		Hostname:         meta.Hostname,
 		OS:               meta.OS,
@@ -279,6 +327,10 @@ func (s *Sentinel) doRegister(ctx context.Context, token, pubKeyB64 string) (*tr
 		IPAddress:        meta.IPAddress,
 		InterfaceSubnets: meta.InterfaceSubnets,
 	}
+}
+
+func (s *Sentinel) doRegister(ctx context.Context, token, pubKeyB64 string) (*transport.RegisterResponse, error) {
+	regReq := s.registrationRequest(pubKeyB64)
 
 	var lastErr error
 	for attempt := range maxRegisterRetries {
@@ -328,7 +380,7 @@ func (s *Sentinel) trackPollResult(err error, failureMsg string) {
 	}
 
 	s.credentialFailures++
-	if s.credentialFailures < credentialAlertAfter || (s.credentialFailures-credentialAlertAfter)%credentialAlertRepeat != 0 {
+	if !credentialAlertDue(s.credentialFailures) {
 		s.logger.Warn(failureMsg, "error", err)
 		return
 	}
@@ -341,6 +393,10 @@ func (s *Sentinel) trackPollResult(err error, failureMsg string) {
 	)
 }
 
+func credentialAlertDue(rejections int) bool {
+	return rejections >= credentialAlertAfter && (rejections-credentialAlertAfter)%credentialAlertRepeat == 0
+}
+
 // pollOnce performs a single poll cycle: fetch tasks, cache the embedded
 // config, and dispatch each task by type.
 func (s *Sentinel) pollOnce(ctx context.Context) error {
@@ -348,14 +404,23 @@ func (s *Sentinel) pollOnce(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("get tasks: %w", err)
 	}
+	s.verifiedPoll = true
+	s.setIdentity(resp.Identity)
 
-	s.applyConfig(resp.Config)
-	if !s.ready {
-		if err := notifyReady(); err != nil {
-			s.logger.Warn("could not notify service readiness", "error", err)
-		} else {
-			s.ready = true
+	if resp.Identity != commonsentinel.IdentitySeparate {
+		s.applyConfig(resp.Config)
+	}
+
+	if resp.Identity == commonsentinel.IdentitySeparate {
+		s.logger.Warn("another process uses this sentinel identity; requesting a new one", "sentinel_id", s.sentinelID)
+		if _, err := s.separate(ctx, ""); err != nil {
+			return fmt.Errorf("separate: %w", err)
 		}
+		return errIdentityReplaced
+	}
+	if resp.Identity != "" {
+		// Pending, or a verdict this version does not know: wait without running tasks.
+		return nil
 	}
 
 	for _, task := range resp.Tasks {

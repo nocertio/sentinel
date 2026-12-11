@@ -1,6 +1,6 @@
 // Package signing is the sentinel's RFC 9421 facade over the shared
 // nocert-common/pkg/httpsig primitive: sign every backend request, and verify
-// the signed response, binding it to the request's nonce.
+// the signed response, binding it to the request's key and nonce.
 package signing
 
 import (
@@ -20,21 +20,20 @@ func SignRequest(req *http.Request, body []byte, priv ed25519.PrivateKey, keyID 
 	return httpsig.SignRequest(req, body, priv, keyID)
 }
 
-// VerifyResponse verifies resp against pub and requires its tag to equal
-// requestNonce, binding the response to the request that produced it.
-func VerifyResponse(resp *http.Response, requestNonce string, pub ed25519.PublicKey, keyID string) error {
-	return httpsig.VerifyResponse(resp, requestNonce, pub, keyID)
+// VerifyResponse verifies resp against pub and requires the given tag.
+func VerifyResponse(resp *http.Response, tag string, pub ed25519.PublicKey, keyID string) error {
+	return httpsig.VerifyResponse(resp, tag, pub, keyID)
 }
 
-// NonceFromRequest returns the nonce SignRequest stamped on req, which the
-// transport passes to VerifyResponse to bind the response.
-func NonceFromRequest(req *http.Request) (string, error) {
+// ResponseTagForRequest binds the key id and nonce of req: one backend key
+// answers every sentinel, so the nonce alone could be replayed across keys.
+func ResponseTagForRequest(req *http.Request) (string, error) {
 	d, err := httpsig.RequestDetails(req)
 	if err != nil {
 		return "", err
 	}
-	if d.Nonce == "" {
-		return "", fmt.Errorf("missing nonce in signature-input")
+	if d.Nonce == "" || d.KeyID == "" {
+		return "", fmt.Errorf("missing nonce or keyid in signature-input")
 	}
-	return d.Nonce, nil
+	return httpsig.BoundResponseTag(d.KeyID, d.Nonce), nil
 }

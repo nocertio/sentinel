@@ -125,6 +125,10 @@ func main() {
 }
 
 func startupExitCode(err error) int {
+	// An unsigned 402 or 409 may come from a proxy: it must never stop restarts.
+	if transport.Retryable(err) {
+		return 1
+	}
 	if errors.Is(err, sentinel.ErrSetupRequired) {
 		return exitConfiguration
 	}

@@ -57,7 +57,7 @@ func TestRotateKeyResponseValidation(t *testing.T) {
 						return
 					}
 					key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x22}, ed25519.SeedSize))
-					digest, input, signature := httpsig.SignResponse(tc.status, []byte(tc.body), details.Nonce, key, "server-1")
+					digest, input, signature := httpsig.SignResponse(tc.status, []byte(tc.body), httpsig.BoundResponseTag(details.KeyID, details.Nonce), key, "server-1")
 					w.Header().Set("Content-Digest", digest)
 					w.Header().Set("Signature-Input", input)
 					w.Header().Set("Signature", signature)
@@ -117,7 +117,7 @@ func TestDoSignedClosesOriginalResponseBody(t *testing.T) {
 	})
 	tr := &closeTrackingTransport{RoundTripper: c.httpClient.Transport}
 	c.httpClient.Transport = tr
-	resp, _, err := c.doSigned(context.Background(), http.MethodGet, "/tasks", nil)
+	resp, _, _, err := c.doSigned(context.Background(), http.MethodGet, "/tasks", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func fastRetriesForTest(t *testing.T) {
 
 // newReportClient builds a signed client against a server whose handler is h. The
 // server signing key matches the client's expected key, so a signed 2xx verifies;
-// unsigned 4xx/5xx responses exercise the retry decisions (doSigned only verifies 2xx).
+// unsigned 4xx/5xx responses exercise the retry decisions (doSigned reports a non-2xx as signed only with a valid backend signature).
 func newReportClient(t *testing.T, h http.HandlerFunc) *Client {
 	t.Helper()
 	sentinelPriv := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x11}, ed25519.SeedSize))
@@ -149,7 +149,7 @@ func newReportClient(t *testing.T, h http.HandlerFunc) *Client {
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return NewClient(srv.URL, "sentinel-id-1", "sentinel-1", sentinelPriv, serverPriv.Public().(ed25519.PublicKey), "server-1", "1.2.3", logger)
+	return NewClient(srv.URL, "sentinel-id-1", "sentinel-1", sentinelPriv, serverPriv.Public().(ed25519.PublicKey), "server-1", "1.2.3", testProcess, logger)
 }
 
 // TestPostReport_RetriesTransientThenSucceeds pins report-delivery durability: two
@@ -175,7 +175,7 @@ func TestPostReport_RetriesTransientThenSucceeds(t *testing.T) {
 			return
 		}
 		respBody := []byte(`{"accepted":true}`)
-		digest, si, sg := httpsig.SignResponse(http.StatusAccepted, respBody, details.Nonce, serverPriv, signingKeyID)
+		digest, si, sg := httpsig.SignResponse(http.StatusAccepted, respBody, httpsig.BoundResponseTag(details.KeyID, details.Nonce), serverPriv, signingKeyID)
 		w.Header().Set("Content-Digest", digest)
 		w.Header().Set("Signature-Input", si)
 		w.Header().Set("Signature", sg)
@@ -186,7 +186,7 @@ func TestPostReport_RetriesTransientThenSucceeds(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	c := NewClient(srv.URL, "sentinel-id-1", "sentinel-1", sentinelPriv, serverPriv.Public().(ed25519.PublicKey), signingKeyID, "1.2.3", logger)
+	c := NewClient(srv.URL, "sentinel-id-1", "sentinel-1", sentinelPriv, serverPriv.Public().(ed25519.PublicKey), signingKeyID, "1.2.3", testProcess, logger)
 
 	if err := c.PostReport(context.Background(), &ReportRequest{}); err != nil {
 		t.Fatalf("PostReport should have succeeded after retries: %v", err)
@@ -322,15 +322,14 @@ func TestDoSigned_RoundTrip(t *testing.T) {
 			return
 		}
 
-		// Extract nonce from the inbound Signature-Input so we can bind
-		// the response to it via the `tag` parameter.
+		// Bind the response to the inbound key and nonce via the `tag` parameter.
 		details, err := httpsig.RequestDetails(r)
 		if err != nil || details.Nonce == "" {
 			t.Errorf("server parse signature-input: %v", err)
 			http.Error(w, "no nonce", http.StatusBadRequest)
 			return
 		}
-		reqNonce := details.Nonce
+		responseTag := httpsig.BoundResponseTag(details.KeyID, details.Nonce)
 
 		// Build the response body.
 		respBody, err := json.Marshal(TasksResponse{
@@ -348,8 +347,7 @@ func TestDoSigned_RoundTrip(t *testing.T) {
 			t.Fatalf("marshal: %v", err)
 		}
 
-		// Sign the response with tag = request nonce.
-		digest, si, sg := httpsig.SignResponse(http.StatusOK, respBody, reqNonce, serverPriv, signingKeyID)
+		digest, si, sg := httpsig.SignResponse(http.StatusOK, respBody, responseTag, serverPriv, signingKeyID)
 		w.Header().Set("Content-Digest", digest)
 		w.Header().Set("Signature-Input", si)
 		w.Header().Set("Signature", sg)
@@ -362,7 +360,7 @@ func TestDoSigned_RoundTrip(t *testing.T) {
 	defer srv.Close()
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	c := NewClient(srv.URL, "sentinel-id-1", sentinelKeyID, sentinelPriv, signingPub, signingKeyID, "1.2.3", logger)
+	c := NewClient(srv.URL, "sentinel-id-1", sentinelKeyID, sentinelPriv, signingPub, signingKeyID, "1.2.3", testProcess, logger)
 
 	tasks, err := c.GetTasks(context.Background())
 	if err != nil {
@@ -374,8 +372,8 @@ func TestDoSigned_RoundTrip(t *testing.T) {
 }
 
 // TestDoSigned_RejectsResponseWithWrongTag asserts the transport
-// refuses a response whose tag does not match the request nonce we
-// just sent (replay defense).
+// refuses a response whose tag does not match the request we just sent
+// (replay defense).
 func TestDoSigned_RejectsResponseWithWrongTag(t *testing.T) {
 	sentinelSeed := bytes.Repeat([]byte{0x11}, ed25519.SeedSize)
 	sentinelPriv := ed25519.NewKeyFromSeed(sentinelSeed)
@@ -405,12 +403,86 @@ func TestDoSigned_RejectsResponseWithWrongTag(t *testing.T) {
 	defer srv.Close()
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	c := NewClient(srv.URL, "sentinel-id-1", sentinelKeyID, sentinelPriv, signingPub, signingKeyID, "1.2.3", logger)
+	c := NewClient(srv.URL, "sentinel-id-1", sentinelKeyID, sentinelPriv, signingPub, signingKeyID, "1.2.3", testProcess, logger)
 
 	if _, err := c.GetTasks(context.Background()); err == nil {
 		t.Errorf("expected GetTasks to fail on bad response tag, got nil")
 	} else if !strings.Contains(err.Error(), "signature") {
 		t.Errorf("expected signature error, got %v", err)
+	}
+}
+
+// One backend key signs the answers of every sentinel, so only a tag bound to
+// the key this request was signed with proves the answer is for this agent: a
+// plain nonce or another key's binding could come from a request someone else
+// signed with our nonce.
+func TestDoSigned_ResponseTagBoundToSigningKey(t *testing.T) {
+	valid, err := json.Marshal(RotateResponse{KeyID: "rotated-key", KeyExpiresAt: time.Now().Add(30 * 24 * time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainNonce := func(d *httpsig.Details) string { return d.Nonce }
+	otherKey := func(d *httpsig.Details) string { return httpsig.BoundResponseTag("another-sentinel-key", d.Nonce) }
+	boundToSigningKey := func(d *httpsig.Details) string { return httpsig.BoundResponseTag(d.KeyID, d.Nonce) }
+	for _, tc := range []struct {
+		name   string
+		status int
+		tag    func(*httpsig.Details) string
+		check  func(t *testing.T, err error)
+	}{
+		{"plain nonce on success", 200, plainNonce, rejectedAsUnverifiable},
+		{"plain nonce on conflict", 409, plainNonce, treatedAsTransient},
+		{"plain nonce on plan limit", 402, plainNonce, treatedAsTransient},
+		{"other key on success", 200, otherKey, rejectedAsUnverifiable},
+		{"other key on conflict", 409, otherKey, treatedAsTransient},
+		{"bound on success", 200, boundToSigningKey, func(t *testing.T, err error) {
+			if err != nil {
+				t.Fatalf("correctly bound response rejected: %v", err)
+			}
+		}},
+		{"bound on conflict", 409, boundToSigningKey, func(t *testing.T, err error) {
+			if !errors.Is(err, ErrInstanceNotActive) {
+				t.Fatalf("correctly bound conflict not acted on: %v", err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newReportClient(t, func(w http.ResponseWriter, r *http.Request) {
+				details, err := httpsig.RequestDetails(r)
+				if err != nil {
+					t.Error(err)
+					w.WriteHeader(400)
+					return
+				}
+				body := []byte(`{"error":"refused"}`)
+				if tc.status == 200 {
+					body = valid
+				}
+				key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x22}, ed25519.SeedSize))
+				digest, input, signature := httpsig.SignResponse(tc.status, body, tc.tag(details), key, "server-1")
+				w.Header().Set("Content-Digest", digest)
+				w.Header().Set("Signature-Input", input)
+				w.Header().Set("Signature", signature)
+				w.WriteHeader(tc.status)
+				_, _ = w.Write(body)
+			})
+			_, err := c.RotateKey(t.Context(), "fixture-public-key")
+			tc.check(t, err)
+		})
+	}
+}
+
+func rejectedAsUnverifiable(t *testing.T, err error) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), "signature") || Retryable(err) {
+		t.Fatalf("expected a permanent signature error, got %v", err)
+	}
+}
+
+func treatedAsTransient(t *testing.T, err error) {
+	t.Helper()
+	if !Retryable(err) || errors.Is(err, ErrInstanceNotActive) || errors.Is(err, ErrPlanLimit) {
+		t.Fatalf("expected a transient error, got %v", err)
 	}
 }
 
@@ -431,7 +503,7 @@ func TestDoSigned_UnsignedErrorResponseSurfacesStatus(t *testing.T) {
 	defer srv.Close()
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	c := NewClient(srv.URL, "sentinel-id-1", "sentinel-1", sentinelPriv, signingPub, "server-1", "1.2.3", logger)
+	c := NewClient(srv.URL, "sentinel-id-1", "sentinel-1", sentinelPriv, signingPub, "server-1", "1.2.3", testProcess, logger)
 
 	_, err := c.GetTasks(context.Background())
 	if err == nil {
@@ -500,7 +572,7 @@ func TestDoSigned_RejectsBodyNotMatchingDigest(t *testing.T) {
 		details, _ := httpsig.RequestDetails(r)
 		signed, _ := json.Marshal(TasksResponse{})
 		// Sign over `signed`, but put different bytes on the wire.
-		digest, si, sg := httpsig.SignResponse(http.StatusOK, signed, details.Nonce, serverPriv, "server-1")
+		digest, si, sg := httpsig.SignResponse(http.StatusOK, signed, httpsig.BoundResponseTag(details.KeyID, details.Nonce), serverPriv, "server-1")
 		w.Header().Set("Content-Digest", digest)
 		w.Header().Set("Signature-Input", si)
 		w.Header().Set("Signature", sg)
@@ -510,7 +582,7 @@ func TestDoSigned_RejectsBodyNotMatchingDigest(t *testing.T) {
 	defer srv.Close()
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	c := NewClient(srv.URL, "sentinel-id-1", "sentinel-1", sentinelPriv, signingPub, "server-1", "1.2.3", logger)
+	c := NewClient(srv.URL, "sentinel-id-1", "sentinel-1", sentinelPriv, signingPub, "server-1", "1.2.3", testProcess, logger)
 
 	if _, err := c.GetTasks(context.Background()); err == nil {
 		t.Fatal("expected an error for a body that does not match its Content-Digest")
@@ -539,7 +611,7 @@ func TestDoSigned_UnsignedSuccessFailsClosed(t *testing.T) {
 	defer srv.Close()
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	c := NewClient(srv.URL, "sentinel-id-1", "sentinel-1", sentinelPriv, signingPub, "server-1", "1.2.3", logger)
+	c := NewClient(srv.URL, "sentinel-id-1", "sentinel-1", sentinelPriv, signingPub, "server-1", "1.2.3", testProcess, logger)
 
 	if _, err := c.GetTasks(context.Background()); err == nil {
 		t.Fatal("expected an unsigned 2xx to be rejected")
@@ -585,7 +657,7 @@ func TestDoSigned_SendsVersionHeader(t *testing.T) {
 		if err != nil {
 			t.Fatalf("marshal: %v", err)
 		}
-		digest, si, sg := httpsig.SignResponse(http.StatusOK, respBody, details.Nonce, serverPriv, signingKeyID)
+		digest, si, sg := httpsig.SignResponse(http.StatusOK, respBody, httpsig.BoundResponseTag(details.KeyID, details.Nonce), serverPriv, signingKeyID)
 		w.Header().Set("Content-Digest", digest)
 		w.Header().Set("Signature-Input", si)
 		w.Header().Set("Signature", sg)
@@ -598,7 +670,7 @@ func TestDoSigned_SendsVersionHeader(t *testing.T) {
 	defer srv.Close()
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	c := NewClient(srv.URL, "sentinel-id-1", sentinelKeyID, sentinelPriv, signingPub, signingKeyID, "1.2.3", logger)
+	c := NewClient(srv.URL, "sentinel-id-1", sentinelKeyID, sentinelPriv, signingPub, signingKeyID, "1.2.3", testProcess, logger)
 
 	if _, err := c.GetTasks(context.Background()); err != nil {
 		t.Fatalf("GetTasks: %v", err)
@@ -668,7 +740,7 @@ func TestUpdateCredentials_RotatesKeyID(t *testing.T) {
 		seenKeyID = details.KeyID
 
 		respBody, _ := json.Marshal(TasksResponse{})
-		digest, si, sg := httpsig.SignResponse(http.StatusOK, respBody, details.Nonce, serverPriv, signingKeyID)
+		digest, si, sg := httpsig.SignResponse(http.StatusOK, respBody, httpsig.BoundResponseTag(details.KeyID, details.Nonce), serverPriv, signingKeyID)
 		w.Header().Set("Content-Digest", digest)
 		w.Header().Set("Signature-Input", si)
 		w.Header().Set("Signature", sg)
@@ -678,7 +750,7 @@ func TestUpdateCredentials_RotatesKeyID(t *testing.T) {
 	defer srv.Close()
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	c := NewClient(srv.URL, "sentinel-id-1", "sentinel-old", oldPriv, signingPub, signingKeyID, "1.2.3", logger)
+	c := NewClient(srv.URL, "sentinel-id-1", "sentinel-old", oldPriv, signingPub, signingKeyID, "1.2.3", testProcess, logger)
 
 	c.UpdateCredentials(newKeyID, newPriv)
 

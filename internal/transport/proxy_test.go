@@ -90,7 +90,7 @@ func TestEnterpriseProxy(t *testing.T) {
 		if r.Method == http.MethodPost {
 			response = []byte(`{"accepted":true}`)
 		}
-		digest, input, signature := httpsig.SignResponse(http.StatusOK, response, details.Nonce, serverKey, "server-key")
+		digest, input, signature := httpsig.SignResponse(http.StatusOK, response, httpsig.BoundResponseTag(details.KeyID, details.Nonce), serverKey, "server-key")
 		w.Header().Set("Content-Digest", digest)
 		w.Header().Set("Signature-Input", input)
 		w.Header().Set("Signature", signature)
@@ -139,7 +139,7 @@ func TestEnterpriseProxy(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, network, addr)
 	}
 	newClient := func(host string) *Client {
-		c := NewClient("https://"+host, "fixture", "agent-key", agentKey, serverKey.Public().(ed25519.PublicKey), "server-key", "test", logger)
+		c := NewClient("https://"+host, "fixture", "agent-key", agentKey, serverKey.Public().(ed25519.PublicKey), "server-key", "test", testProcess, logger)
 		c.httpClient.Timeout = 3 * time.Second
 		return c
 	}

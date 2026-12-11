@@ -83,7 +83,7 @@ func (r *reportRecorder) server(t *testing.T) *httptest.Server {
 			}
 			respBody := []byte(`{"accepted":true}`)
 			digest, sigInput, sig := httpsig.SignResponse(
-				http.StatusOK, respBody, details.Nonce,
+				http.StatusOK, respBody, httpsig.BoundResponseTag(details.KeyID, details.Nonce),
 				testBackendSigningKey(), testBackendSigningKeyID,
 			)
 			w.Header().Set("Content-Digest", digest)
@@ -118,7 +118,7 @@ func newTestSentinelWithClient(t *testing.T, srv *httptest.Server, allowScan boo
 
 	s := newTestSentinel(allowScan)
 	s.cfg.ServerURL = srv.URL
-	s.client = transport.NewClient(srv.URL, "sentinel-test", "key-test", priv, serverPub, testBackendSigningKeyID, "1.2.3", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s.client = transport.NewClient(srv.URL, "sentinel-test", "key-test", priv, serverPub, testBackendSigningKeyID, "1.2.3", transport.NewProcessIdentity(""), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	return s
 }
 

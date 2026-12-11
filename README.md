@@ -145,13 +145,13 @@ Filesystem discovery is limited to files that this service user can read.
 
 ## Build from source
 
-Use Go **1.27.4**. Dependencies are included in `vendor/`; building this checkout
+Use Go **1.27.5**. Dependencies are included in `vendor/`; building this checkout
 does not require access to another repository.
 
 ```sh
-GOTOOLCHAIN=go1.27.4 go test -mod=vendor -race ./...
-GOTOOLCHAIN=go1.27.4 go vet -mod=vendor ./...
-GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+GOTOOLCHAIN=go1.27.5 go test -mod=vendor -race ./...
+GOTOOLCHAIN=go1.27.5 go vet -mod=vendor ./...
+GOTOOLCHAIN=go1.27.5 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
   go build -mod=vendor -trimpath -buildvcs=false \
   -ldflags '-s -w -X nocert.io/sentinel/internal/version.Version=VERSION' \
   -o nocert-sentinel ./cmd/nocert-sentinel

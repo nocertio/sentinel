@@ -2,13 +2,19 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/user"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -27,6 +33,9 @@ func TestStartupExitCode(t *testing.T) {
 		{"invalid token", &transport.HTTPError{StatusCode: 401}, 78},
 		{"forbidden", &transport.HTTPError{StatusCode: 403}, 78},
 		{"capacity or conflict", &transport.HTTPError{StatusCode: 409}, 78},
+		{"plan limit on separation", fmt.Errorf("%w: %w", sentinel.ErrSetupRequired, transport.ErrPlanLimit), 78},
+		{"separation not allowed", fmt.Errorf("separate: %w", transport.ErrInstanceNotActive), 1},
+		{"rejected after a verified poll", fmt.Errorf("backend stopped accepting this process: %w", transport.ErrCredentialsRejected), 1},
 		{"timeout", &transport.HTTPError{StatusCode: 408}, 1},
 		{"rate limited", &transport.HTTPError{StatusCode: 429}, 1},
 		{"unavailable", &transport.HTTPError{StatusCode: 503}, 1},
@@ -34,6 +43,23 @@ func TestStartupExitCode(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, startupExitCode(fmt.Errorf("startup: %w", tc.err)))
+		})
+	}
+}
+
+func TestStartupExitCodeIgnoresUnsignedRefusals(t *testing.T) {
+	t.Cleanup(transport.SetReportRetryForTest(1, time.Millisecond))
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	for _, status := range []int{http.StatusPaymentRequired, http.StatusConflict} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }))
+			t.Cleanup(srv.Close)
+			client := transport.NewClient(srv.URL, "sentinel", "key", key, key.Public().(ed25519.PublicKey), "server-1", "test",
+				transport.NewProcessIdentity(""), slog.New(slog.NewTextHandler(io.Discard, nil)))
+			_, err := client.Separate(t.Context(), transport.SeparateRequest{})
+			require.True(t, transport.Retryable(err))
+			require.Equal(t, 1, startupExitCode(fmt.Errorf("registration: %w", err)), "a proxy's status must not stop restarts")
 		})
 	}
 }

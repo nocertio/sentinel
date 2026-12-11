@@ -131,6 +131,56 @@ type SentinelConfig struct {
 type TasksResponse struct {
 	Config SentinelConfig `json:"config"`
 	Tasks  []TaskResponse `json:"tasks"`
+
+	// Identity is empty in the normal case. IdentityPending tells the sentinel
+	// that another process presents the same identity and it must wait;
+	// IdentitySeparate tells it to enroll a fresh identity via /separate.
+	Identity string `json:"identity,omitempty"`
+}
+
+// Values of TasksResponse.Identity.
+const (
+	IdentityPending  = "pending"
+	IdentitySeparate = "separate"
+)
+
+// Query parameters the sentinel adds to every signed request so the backend
+// can tell processes sharing one identity apart. InstanceQueryParam carries the
+// per-process token (see ValidProcessToken), BootQueryParam the per-boot one.
+const (
+	InstanceQueryParam = "instance"
+	BootQueryParam     = "boot"
+)
+
+const processTokenLen = 32
+
+// ValidProcessToken reports whether s is 32 lowercase hexadecimal characters.
+func ValidProcessToken(s string) bool {
+	if len(s) != processTokenLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// ----------------------------------------------------------------------------
+// POST /api/v1/sentinels/separate
+// ----------------------------------------------------------------------------
+
+// SeparationReasonMachineIDChanged is sent when the host machine-id differs
+// from the one the identity was enrolled with.
+const SeparationReasonMachineIDChanged = "machine_id_changed"
+
+// SeparateRequest asks for a new identity in the same organization. The
+// RegisterRequest fields are flattened into the same JSON object.
+type SeparateRequest struct {
+	RegisterRequest
+	Reason string `json:"reason,omitempty"`
 }
 
 // Task types the sentinel knows how to execute. Constants match the OpenAPI

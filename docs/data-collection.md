@@ -2,7 +2,7 @@
 
 | Source | Data sent to NoCert |
 | --- | --- |
-| Enrollment | Public signing key, hostname, OS, architecture, agent version, local IP address and interface subnets. |
+| Enrollment, or separation of a copied host | Public signing key, hostname, OS, architecture, agent version, local IP address and interface subnets. |
 | Network and local listeners | Certificate DER bytes and SHA-256 fingerprints, endpoint IP/port/SNI, observed TLS versions, cipher suites, negotiated group and OCSP stapling when observed, handshake completion, DH modulus size and SSLv2 cipher specs when available. Sentinel does not measure HSTS. |
 | Filesystem | Certificate DER bytes, fingerprints, certificate file paths and a warning when a nearby private-key file has overly broad permissions. The private-key path is not reported. |
 | Kubernetes | Certificate DER bytes, fingerprints, configured cluster name, namespace, object name/kind, certificate data-key name and cert-manager attribution when present. |
@@ -46,6 +46,8 @@ requests carry RFC 9421 HTTP Message Signatures; responses are verified against
 the server key pinned at enrollment. The local signing key is stored with mode
 `0600`. By default the agent checks rotation every six hours and rotates when
 less than five days remain, signing the rotation request with its current key.
+Signed requests also carry a random identifier of the running process and a
+hash of the kernel boot ID, so NoCert can tell a copied host from the original.
 
 The packaged service runs as an unprivileged user with systemd restrictions and
 no Linux capabilities. It can only discover files accessible to that user.
