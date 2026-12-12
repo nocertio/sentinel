@@ -1,8 +1,15 @@
-# NoCert Sentinel
+# NoCert Sentinel: open source certificate discovery agent
 
-Sentinel collects TLS certificates from private networks, Linux hosts and
-Kubernetes clusters for [NoCert](https://nocert.io). It records where each
-certificate is deployed so you can track it alongside your public-facing services.
+Sentinel finds the TLS certificates inside your network: on private IP ranges,
+Linux hosts and Kubernetes clusters. It reports each certificate and where it is
+deployed to [NoCert](https://nocert.io), which keeps the inventory and alerts
+you before expiry. Licensed under Apache-2.0.
+
+[Documentation](https://docs.nocert.io/sentinels/overview) ·
+[Install guide](https://docs.nocert.io/sentinels/install) ·
+[Kubernetes guide](https://docs.nocert.io/sentinels/kubernetes) ·
+[Pricing](https://nocert.io/pricing) ·
+[Releases](https://github.com/nocertio/sentinel/releases)
 
 It collects certificates from:
 
@@ -12,8 +19,9 @@ It collects certificates from:
 - **Internal DNS zones:** zone transfers (AXFR) of the zones you add in NoCert,
   to probe by name the hosts that already serve TLS.
 
-Sentinel requires a NoCert account. Scan jobs come from NoCert; there is no
-standalone scan command. It does not issue or renew certificates.
+Sentinel requires a NoCert account; a [free plan](https://nocert.io/pricing) is
+available. Scan jobs come from NoCert; there is no standalone scan command. It
+does not issue or renew certificates.
 
 ## Install
 
@@ -55,6 +63,19 @@ EOF
 sudo apt update
 sudo apt install nocert-sentinel
 ```
+
+### RHEL, Rocky, Alma and Amazon Linux
+
+RHEL 9 or later and derivatives, Amazon Linux 2023:
+
+```sh
+sudo curl -fsSL https://repo.nocert.io/rpm/nocert.repo \
+  -o /etc/yum.repos.d/nocert.repo
+sudo dnf install nocert-sentinel
+```
+
+The repository enables package and metadata signature checks. Confirm that the
+key fingerprint matches the one above before accepting it.
 
 ### Enroll
 
