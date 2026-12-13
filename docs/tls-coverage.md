@@ -49,6 +49,8 @@ partial evidence, or no observation.
 The raw collector reads bounded protocol framing and copies opaque DER. It does
 not parse X.509. The standard Go handshake necessarily parses peer certificates;
 authoritative certificate interpretation stays in the backend sandbox.
+If that parsing panics, Sentinel closes the connection, logs a warning and uses
+the raw fallback for this host.
 
 An X.509 parse failure on a TLS 1.3-only server prevents certificate collection:
 Go rejects the certificate before exposing its DER, and the raw fallback cannot
@@ -140,6 +142,9 @@ for its sentinels. Technical limits are fixed in the agent, not individual UI
 settings. Standard keeps onboarding discovery and normal TLS analysis enabled.
 Both modes allow only one open discovery connection per destination IP, across
 ports and SNI names. Targets are interleaved across hosts.
+During a CIDR sweep, up to 50 names from the certificate are tried on the same
+address and port. This stops once that port has held connections for 60 seconds
+in total; the order changes at each sweep.
 
 Gentle uses at most five workers and five connection attempts per second, waits
 one second after closing a connection before reconnecting to that IP, and gives
@@ -216,6 +221,7 @@ For HTTP 429 and 503, task polls, report retries and enrollment retries honor
 valid `Retry-After` values up to one hour, as seconds or an HTTP date. A small
 positive random margin, at most one second, spreads retries without sending them
 before that minimum. Missing, invalid or excessive values use the local backoff.
+A response without a valid backend signature can impose at most five minutes.
 The signed client also keeps this minimum between separate calls, including
 after a report exhausts its attempts. Cancellation interrupts these waits.
 Each HTTP request retains its 30-second

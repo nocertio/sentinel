@@ -36,6 +36,9 @@ var ErrCredentialsRejected = errors.New("backend rejected the sentinel credentia
 // ErrPlanLimit comes only from a signed 402 on a separation.
 var ErrPlanLimit = errors.New("backend refused: plan limit reached")
 
+// ErrSentinelLimit is a 402 on registration: the plan has no Sentinel left.
+var ErrSentinelLimit = errors.New("enrollment refused (HTTP 402): this NoCert plan has reached its Sentinel limit. Remove an unused Sentinel in NoCert or contact NoCert for more")
+
 // ErrInstanceNotActive comes only from a signed 409.
 var ErrInstanceNotActive = errors.New("backend refused: this process does not own the sentinel identity")
 
@@ -60,10 +63,13 @@ func Retryable(err error) bool {
 	return errors.As(err, &status) && (status.StatusCode == http.StatusTooManyRequests || status.StatusCode >= 500 && status.StatusCode <= 599)
 }
 
-func responseError(resp *http.Response) *HTTPError {
+func responseError(resp *http.Response, signed bool) *HTTPError {
 	e := &HTTPError{StatusCode: resp.StatusCode}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 		e.RetryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
+		if !signed {
+			e.RetryAfter = min(e.RetryAfter, maxUnsignedRetryAfter)
+		}
 	}
 	return e
 }
@@ -88,6 +94,10 @@ var (
 // maxHonoredRetryAfterSeconds bounds a server-supplied Retry-After we will honor;
 // anything larger (or overflowing) is ignored in favour of our own backoff.
 const maxHonoredRetryAfterSeconds = 3600
+
+// maxUnsignedRetryAfter bounds a Retry-After the backend did not sign: a proxy
+// may slow the agent down, not silence it. It matches the polling backoff ceiling.
+const maxUnsignedRetryAfter = 5 * time.Minute
 
 // SetReportRetryForTest overrides the report retry schedule and returns a restore
 // func. Report retry is exercised in this package's own tests; consumers driving
@@ -238,7 +248,7 @@ type SeparateRequest = commonsentinel.SeparateRequest
 func (c *Client) GetTasks(ctx context.Context) (*TasksResponse, error) {
 	path := fmt.Sprintf("/api/v1/sentinels/%s/tasks", c.sentinelID)
 
-	resp, body, _, err := c.doSigned(ctx, http.MethodGet, path, nil)
+	resp, body, signed, err := c.doSigned(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -250,7 +260,7 @@ func (c *Client) GetTasks(ctx context.Context) (*TasksResponse, error) {
 		return nil, fmt.Errorf("%w (status %d): %s", ErrCredentialsRejected, resp.StatusCode, reason)
 	}
 	if !is2xx(resp.StatusCode) {
-		return nil, responseError(resp)
+		return nil, responseError(resp, signed)
 	}
 
 	var tasks TasksResponse
@@ -321,7 +331,7 @@ func (c *Client) postWithRetry(ctx context.Context, path string, payload []byte,
 			return nil, statusErr
 		}
 		lastErr = statusErr
-		retryAfter = responseError(resp).RetryAfter
+		retryAfter = responseError(resp, signed).RetryAfter
 	}
 	return nil, fmt.Errorf("request failed after %d attempts: %w", reportMaxAttempts, lastErr)
 }
@@ -335,9 +345,9 @@ func statusError(resp *http.Response, signed, separating bool) error {
 	case signed && resp.StatusCode == http.StatusConflict:
 		return ErrInstanceNotActive
 	case !signed && (resp.StatusCode == http.StatusPaymentRequired || resp.StatusCode == http.StatusConflict):
-		return errors.Join(errTransient, responseError(resp))
+		return errors.Join(errTransient, responseError(resp, signed))
 	}
-	return responseError(resp)
+	return responseError(resp, signed)
 }
 
 // retryDelay is the wait before the given attempt (attempt >= 1). It honors a
@@ -458,8 +468,11 @@ func Register(ctx context.Context, serverURL, token string, regReq RegisterReque
 		return nil, fmt.Errorf("reading register response: %w", errors.Join(errTransient, err))
 	}
 
+	if resp.StatusCode == http.StatusPaymentRequired {
+		return nil, ErrSentinelLimit
+	}
 	if !is2xx(resp.StatusCode) {
-		return nil, fmt.Errorf("registration failed: %w", responseError(resp))
+		return nil, fmt.Errorf("registration failed: %w", responseError(resp, false))
 	}
 
 	var result RegisterResponse
@@ -553,7 +566,7 @@ func (c *Client) doSigned(ctx context.Context, method, path string, body []byte)
 		onSigned()
 	}
 
-	if delay := responseError(resp).RetryAfter; delay > 0 {
+	if delay := responseError(resp, signed).RetryAfter; delay > 0 {
 		deadline := time.Now().Add(delay)
 		c.mu.Lock()
 		if deadline.After(c.retryNotBefore) {

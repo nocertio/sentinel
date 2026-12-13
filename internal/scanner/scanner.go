@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"log/slog"
+	mathrand "math/rand/v2"
 	"slices"
 	"sort"
 	"strings"
@@ -28,6 +29,12 @@ const (
 	// MaxSNIReprobesPerTarget caps the number of SNI re-probes per IP:port.
 	// CDN certs can have 100+ SANs; re-probing all is wasteful.
 	MaxSNIReprobesPerTarget = 50
+
+	// reprobeBudgetTimeouts ends the SNI re-probes of an IP:port once the host
+	// has held our connections for this many timeouts (60 s by default). Without
+	// it, a host that stops answering blocks the sweep, and task polling with it,
+	// for minutes per port.
+	reprobeBudgetTimeouts = 12
 
 	// Defaults for concurrent execution
 	DefaultWorkers       = 50
@@ -282,8 +289,9 @@ func (s *Scanner) ScanStream(ctx context.Context, cfg ScanConfig) (<-chan ProbeO
 // Errors are logged at Debug level and not collected.
 func (s *Scanner) probeTarget(ctx context.Context, tgt target, cfg ScanConfig, resultCh chan<- ProbeOutput, rateTicker *time.Ticker) {
 	prober := s.prober
+	dialer := s.dialer(rateTicker.C, cfg.gentle)
 	if p, ok := prober.(*tlsProber); ok {
-		prober = &tlsProber{logger: p.logger, dialer: s.dialer(rateTicker.C, cfg.gentle)}
+		prober = &tlsProber{logger: p.logger, dialer: dialer}
 	}
 	probe := func(name string) (*tlsprobe.Result, error) {
 		if _, ok := prober.(*tlsProber); !ok {
@@ -347,7 +355,6 @@ func (s *Scanner) probeTarget(ctx context.Context, tgt target, cfg ScanConfig, r
 	if !cfg.SkipSNIReprobe && len(probeResult.PeerCerts) > 0 {
 		leaf := probeResult.PeerCerts[0]
 		seen := map[string]bool{strings.ToLower(out.SNI): true}
-		reprobes := 0
 
 		reprobeWith := func(sni string) {
 			sniResult, err := probe(sni)
@@ -369,14 +376,14 @@ func (s *Scanner) probeTarget(ctx context.Context, tgt target, cfg ScanConfig, r
 			}
 		}
 
-		for _, san := range leaf.DNSNames {
-			if reprobes >= MaxSNIReprobesPerTarget || ctx.Err() != nil {
+		names := slices.DeleteFunc(slices.Clone(leaf.DNSNames), func(san string) bool { return strings.HasPrefix(san, "*") })
+		names = names[:min(len(names), MaxSNIReprobesPerTarget)]
+		// A host cut short by its budget must not lose the same names every sweep.
+		mathrand.Shuffle(len(names), func(i, j int) { names[i], names[j] = names[j], names[i] })
+		for _, san := range names {
+			if ctx.Err() != nil || dialer.hostTime() >= reprobeBudgetTimeouts*cfg.Timeout {
 				break
 			}
-			if strings.HasPrefix(san, "*") {
-				continue
-			}
-			reprobes++
 			reprobeWith(san)
 		}
 	}

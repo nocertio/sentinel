@@ -680,6 +680,24 @@ func TestDoSigned_SendsVersionHeader(t *testing.T) {
 	}
 }
 
+func TestRegister_PlanLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "secret-proxy-text", http.StatusPaymentRequired)
+	}))
+	defer srv.Close()
+
+	_, err := Register(context.Background(), srv.URL, "enroll-token", RegisterRequest{})
+	if !errors.Is(err, ErrSentinelLimit) {
+		t.Fatalf("expected ErrSentinelLimit, got: %v", err)
+	}
+	if Retryable(err) {
+		t.Fatalf("a plan limit must not be retryable: %v", err)
+	}
+	if strings.Contains(err.Error(), "secret-proxy-text") {
+		t.Fatalf("response body must not be reflected: %v", err)
+	}
+}
+
 // TestRegister_StatusInErrorDiscriminates4xx5xx asserts Register surfaces the
 // numeric status in a typed error, including temporary 429 responses.
 func TestRegister_StatusInErrorDiscriminates4xx5xx(t *testing.T) {

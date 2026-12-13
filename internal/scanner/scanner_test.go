@@ -631,8 +631,12 @@ func TestSNIReprobing(t *testing.T) {
 	assert.Equal(t, "10.0.0.1", result.NetworkObservations[0].IP)
 
 	// Both named services remain represented, including the shared certificate.
-	assert.Equal(t, "other.example.com", result.NetworkObservations[2].SNI)
-	assert.Equal(t, "10.0.0.1", result.NetworkObservations[2].IP)
+	var names []string
+	for _, o := range result.NetworkObservations[1:] {
+		names = append(names, o.SNI)
+		assert.Equal(t, "10.0.0.1", o.IP)
+	}
+	assert.ElementsMatch(t, []string{"default.example.com", "other.example.com"}, names)
 
 	// Two distinct fingerprints across the two certs
 	require.Len(t, result.Certificates, 2)

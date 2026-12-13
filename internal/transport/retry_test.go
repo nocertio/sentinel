@@ -119,7 +119,7 @@ func TestRetryAfterBoundsAndClassification(t *testing.T) {
 			}
 		}
 		for _, status := range []int{302, 400, 401, 403, 404, 429, 500, 503, 599} {
-			e := responseError(&http.Response{StatusCode: status, Header: http.Header{"Retry-After": []string{"120"}}})
+			e := responseError(&http.Response{StatusCode: status, Header: http.Header{"Retry-After": []string{"120"}}}, false)
 			if Retryable(e) != (status == 429 || status >= 500) {
 				t.Errorf("retry classification for %d", status)
 			}
@@ -183,4 +183,51 @@ func TestRetryAfterSurvivesExhaustedReportAttempts(t *testing.T) {
 			t.Fatal("request sent after cancellation during shared cooldown")
 		}
 	})
+}
+
+func TestUnsignedRetryAfterIsCapped(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		signed bool
+		want   time.Duration
+	}{
+		{"unsigned", false, 5 * time.Minute},
+		{"signed", true, time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				agentKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, 32))
+				serverKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, 32))
+				c := NewClient("https://backend.invalid", "agent", "agent-key", agentKey, serverKey.Public().(ed25519.PublicKey), "server-key", "test", testProcess, slog.Default())
+				var arrivals []time.Time
+				c.httpClient.Transport = retryRoundTripper(func(r *http.Request) (*http.Response, error) {
+					if r.Body != nil {
+						_ = r.Body.Close()
+					}
+					arrivals = append(arrivals, time.Now())
+					header := http.Header{"Retry-After": []string{"3600"}}
+					if tc.signed {
+						details, err := httpsig.RequestDetails(r)
+						if err != nil {
+							t.Fatal(err)
+						}
+						digest, input, sig := httpsig.SignResponse(429, nil, httpsig.BoundResponseTag(details.KeyID, details.Nonce), serverKey, "server-key")
+						header.Set("Content-Digest", digest)
+						header.Set("Signature-Input", input)
+						header.Set("Signature", sig)
+					}
+					return &http.Response{StatusCode: 429, Header: header, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+				})
+				_, err := c.GetTasks(t.Context())
+				var status *HTTPError
+				if !errors.As(err, &status) || status.RetryAfter != tc.want {
+					t.Fatalf("poll guidance: %v", err)
+				}
+				_, _ = c.RotateKey(t.Context(), "fixture-public-key")
+				if got := arrivals[1].Sub(arrivals[0]); got != tc.want {
+					t.Fatalf("next call after %s, want %s", got, tc.want)
+				}
+			})
+		})
+	}
 }

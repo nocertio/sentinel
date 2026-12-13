@@ -129,7 +129,7 @@ func startupExitCode(err error) int {
 	if transport.Retryable(err) {
 		return 1
 	}
-	if errors.Is(err, sentinel.ErrSetupRequired) {
+	if errors.Is(err, sentinel.ErrSetupRequired) || errors.Is(err, transport.ErrSentinelLimit) {
 		return exitConfiguration
 	}
 	var status *transport.HTTPError

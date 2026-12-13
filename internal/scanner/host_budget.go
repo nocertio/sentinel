@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"nocert.io/common/pkg/tlsprobe"
@@ -108,7 +109,12 @@ type scanDialer struct {
 	gap            time.Duration
 	blockLocal     bool
 	interfaceAddrs func() ([]net.Addr, error)
+	connected      atomic.Int64
 }
+
+// hostTime is the time spent connecting or connected to remote hosts, without
+// the waits for our own per-host and per-second limits.
+func (d *scanDialer) hostTime() time.Duration { return time.Duration(d.connected.Load()) }
 
 var errLocalScanDisabled = errors.New("host-local connections are disabled")
 
@@ -172,12 +178,20 @@ func (d *scanDialer) DialContextWithTimeout(ctx context.Context, network, addres
 		if err != nil {
 			return nil, err
 		}
-		limited := &rateLimitedDialer{base: &net.Dialer{}, ticks: d.ticks}
-		conn, err := tlsprobe.DialContext(ctx, limited, network, net.JoinHostPort(ip.String(), port), timeout)
-		if err == nil {
-			return &budgetConn{Conn: conn, release: release}, nil
+		if err := waitTick(ctx, d.ticks); err != nil {
+			release()
+			return nil, err
 		}
-		release()
+		started := time.Now()
+		finish := sync.OnceFunc(func() {
+			d.connected.Add(int64(time.Since(started)))
+			release()
+		})
+		conn, err := tlsprobe.DialContext(ctx, &net.Dialer{}, network, net.JoinHostPort(ip.String(), port), timeout)
+		if err == nil {
+			return &budgetConn{Conn: conn, release: finish}, nil
+		}
+		finish()
 		lastErr = err
 		if ctx.Err() != nil {
 			break
