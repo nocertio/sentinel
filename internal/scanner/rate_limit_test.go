@@ -3,7 +3,6 @@ package scanner
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"log/slog"
 	"net"
 	"sync"
@@ -13,23 +12,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type notifiedDialer struct{ calls chan string }
-
-func (d *notifiedDialer) DialContext(_ context.Context, network, addr string) (net.Conn, error) {
-	d.calls <- network + ":" + addr
-	return nil, errors.New("test dial refused")
-}
-
-func TestRateLimitedDialerSharesTokens(t *testing.T) {
+func TestWaitTickSharesTokens(t *testing.T) {
 	ticks := make(chan time.Time)
-	base := &notifiedDialer{calls: make(chan string, 8)}
-	d := &rateLimitedDialer{base: base, ticks: ticks}
+	admitted := make(chan struct{}, 8)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var wg sync.WaitGroup
 	for range 8 {
-		wg.Add(1)
-		go func() { defer wg.Done(); _, _ = d.DialContext(ctx, "tcp", "127.0.0.1:443") }()
+		wg.Go(func() {
+			if waitTick(ctx, ticks) == nil {
+				admitted <- struct{}{}
+			}
+		})
 	}
 	for range 3 {
 		select {
@@ -38,27 +32,22 @@ func TestRateLimitedDialerSharesTokens(t *testing.T) {
 			t.Fatal("connections did not wait for a token")
 		}
 		select {
-		case addr := <-base.calls:
-			require.Equal(t, "tcp:127.0.0.1:443", addr)
+		case <-admitted:
 		case <-time.After(time.Second):
-			t.Fatal("released token did not reach dialer")
+			t.Fatal("released token admitted no connection")
 		}
 	}
 	cancel()
 	wg.Wait()
-	require.Empty(t, base.calls, "waiting connections must not dial after cancellation")
+	require.Empty(t, admitted, "waiting connections must not be admitted after cancellation")
 }
 
-func TestRateLimitedDialerCancelledWithReadyToken(t *testing.T) {
+func TestWaitTickCancelledWithReadyToken(t *testing.T) {
 	ticks := make(chan time.Time, 1)
 	ticks <- time.Now()
-	base := &notifiedDialer{calls: make(chan string, 1)}
-	d := &rateLimitedDialer{base: base, ticks: ticks}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := d.DialContext(ctx, "tcp", "127.0.0.1:443")
-	require.ErrorIs(t, err, context.Canceled)
-	require.Empty(t, base.calls)
+	require.ErrorIs(t, waitTick(ctx, ticks), context.Canceled)
 }
 
 func TestScanEnumerationSharesConnectionBudget(t *testing.T) {

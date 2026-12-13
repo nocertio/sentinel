@@ -2,8 +2,10 @@ package scanner
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"io"
+	"log/slog"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -64,4 +66,51 @@ func TestLegacyFallbackRetainsProtocolAndOpaqueCertificate(t *testing.T) {
 			require.LessOrEqual(t, connections.Load(), int32(7))
 		})
 	}
+}
+
+type panicOnceDialer struct {
+	*scanDialer
+	panicked bool
+}
+
+func (d *panicOnceDialer) DialContextWithTimeout(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
+	conn, err := d.scanDialer.DialContextWithTimeout(ctx, network, addr, timeout)
+	if err != nil || d.panicked {
+		return conn, err
+	}
+	d.panicked = true
+	return panicConn{conn}, nil
+}
+
+type panicConn struct{ net.Conn }
+
+func (panicConn) Read([]byte) (int, error) { panic("malformed certificate") }
+
+func TestHandshakePanicFallsBackToRawCollection(t *testing.T) {
+	cert := certificateWithNames(t, 1)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	require.NoError(t, err)
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_, _ = io.Copy(io.Discard, conn)
+			}()
+		}
+	}()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	// The raw collection can only connect once the failed connection is closed.
+	dialer := &panicOnceDialer{scanDialer: &scanDialer{hosts: &hostBudget{}, ticks: ticker.C}}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	prober := &tlsProber{logger: slog.New(slog.DiscardHandler), dialer: dialer}
+	result, err := prober.Probe(ctx, "127.0.0.1", ln.Addr().(*net.TCPAddr).Port, time.Second, "")
+	require.NoError(t, err)
+	require.Equal(t, cert.Certificate, result.RawChain)
 }

@@ -19,13 +19,20 @@ chown -R nocert-sentinel:nocert-sentinel /etc/nocert-sentinel
 # and calling it there aborts the install under `set -e`.
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
-    systemctl enable nocert-sentinel
-    # On upgrade, restart to pick up the new binary; no-op on first install
-    # (the operator starts the service after enrollment).
-    # Backend availability must not leave the package half-configured. The
-    # service's notify readiness (and any startup failure) remains visible to
-    # systemd and the provisioning tool after this job has been queued.
-    systemctl try-restart --no-block nocert-sentinel
+    # Enabling a service the operator masked fails and would leave the package
+    # half-configured, so a masked service is left alone.
+    case "$(systemctl is-enabled nocert-sentinel 2>/dev/null)" in
+        masked*) ;;
+        *)
+            systemctl enable nocert-sentinel
+            # On upgrade, restart to pick up the new binary; no-op on first install
+            # (the operator starts the service after enrollment).
+            # Backend availability must not leave the package half-configured. The
+            # service's notify readiness (and any startup failure) remains visible to
+            # systemd and the provisioning tool after this job has been queued.
+            systemctl try-restart --no-block nocert-sentinel
+            ;;
+    esac
 else
     echo "Note: systemd not running, skipping systemd integration."
 fi

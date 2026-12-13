@@ -34,6 +34,7 @@ func TestStartupExitCode(t *testing.T) {
 		{"forbidden", &transport.HTTPError{StatusCode: 403}, 78},
 		{"capacity or conflict", &transport.HTTPError{StatusCode: 409}, 78},
 		{"plan limit on separation", fmt.Errorf("%w: %w", sentinel.ErrSetupRequired, transport.ErrPlanLimit), 78},
+		{"sentinel limit on enrollment", transport.ErrSentinelLimit, 78},
 		{"separation not allowed", fmt.Errorf("separate: %w", transport.ErrInstanceNotActive), 1},
 		{"rejected after a verified poll", fmt.Errorf("backend stopped accepting this process: %w", transport.ErrCredentialsRejected), 1},
 		{"timeout", &transport.HTTPError{StatusCode: 408}, 1},
