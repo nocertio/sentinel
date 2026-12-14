@@ -23,6 +23,9 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/etc/nocert-sentinel
+# Copy of the last working configuration, used when config.yaml is rejected.
+StateDirectory=nocert-sentinel
+StateDirectoryMode=0700
 PrivateTmp=true
 PrivateDevices=true
 UMask=0077

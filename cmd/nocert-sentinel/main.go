@@ -48,7 +48,13 @@ func main() {
 		os.Exit(0)
 	}
 
-	cfg, err := config.Load(*configPath)
+	// Only the packaged service has a state directory: a command typed by an
+	// operator must show the error instead of working around it.
+	workingCopy := ""
+	if dir := os.Getenv("STATE_DIRECTORY"); dir != "" && *enrollToken == "" && !*checkImage {
+		workingCopy = filepath.Join(dir, "config.yaml")
+	}
+	cfg, rejected, err := config.LoadOrRestore(*configPath, workingCopy)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(exitConfiguration)
@@ -75,6 +81,13 @@ func main() {
 
 	logger := setupLogger(cfg.LogLevel, cfg.LogFormat)
 	logger.Info("starting nocert-sentinel", "version", version.Version)
+	if rejected != nil {
+		logger.Error("configuration rejected, using the last working one",
+			"config", *configPath,
+			"error", rejected,
+			"action", "fix the file, then run: sudo systemctl restart nocert-sentinel",
+		)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -116,6 +129,19 @@ func main() {
 	// over config so a cloud-init-injected token overrides any stale value baked
 	// into the template's config.yaml.
 	serviceToken := resolveEnrollToken(os.Getenv("NOCERT_ENROLL_TOKEN"), cfg.EnrollToken)
+	if workingCopy != "" && rejected == nil {
+		data, err := cfg.WorkingCopy()
+		if err != nil {
+			logger.Warn("cannot keep a copy of the configuration", "error", err)
+		} else {
+			// Kept once the server answered, so server_url is known to be right too.
+			s.OnReady = func() {
+				if err := config.SaveWorkingCopy(workingCopy, data); err != nil {
+					logger.Warn("cannot keep a copy of the configuration", "error", err)
+				}
+			}
+		}
+	}
 	if err := s.Run(ctx, serviceToken); err != nil {
 		logger.Error("sentinel exited with error", "error", err)
 		os.Exit(startupExitCode(err))

@@ -1,8 +1,7 @@
 # Read-only access for the NoCert sentinel Kubernetes connector.
 #
-# This manifest is duplicated as a constant in the "Add cluster" wizard
-# (nocert-app/frontend/src/components/sentinels/AddClusterModal.tsx). When you
-# change the RBAC rules here, propagate the change there too.
+# The NoCert interface generates the same rules when you connect a cluster.
+# Keep both in step.
 #
 # What this grants: get/list on Secrets (cluster-wide) and get on ConfigMaps.
 # Kubernetes RBAC cannot restrict Secret access by type or by field, so any

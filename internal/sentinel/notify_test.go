@@ -78,17 +78,22 @@ func TestReadinessIgnoresUnsignedSuccess(t *testing.T) {
 		}
 		_, _ = w.Write([]byte(`{"config":{},"tasks":[]}`))
 	})
+	readyCalls := 0
+	s.OnReady = func() { readyCalls++ }
 	require.NoError(t, s.connect(kf))
 
 	require.Error(t, s.pollOnce(t.Context()))
 	_, err := readNotification(conn, 20*time.Millisecond)
 	require.Error(t, err, "an unsigned success must not make the service ready")
+	require.Zero(t, readyCalls)
 
 	signed.Store(true)
 	require.ErrorIs(t, s.pollOnce(t.Context()), transport.ErrCredentialsRejected)
 	got, err := readNotification(conn, time.Second)
 	require.NoError(t, err)
 	require.Equal(t, "READY=1", got)
+	require.ErrorIs(t, s.pollOnce(t.Context()), transport.ErrCredentialsRejected)
+	require.Equal(t, 1, readyCalls)
 }
 
 func TestNotifyReadyWithoutSystemd(t *testing.T) {

@@ -50,6 +50,7 @@ const (
 type ScanConfig struct {
 	batch         bool
 	gentle        bool
+	skipSilent    bool
 	IPRanges      []string
 	Ports         []int
 	Timeout       time.Duration
@@ -290,6 +291,7 @@ func (s *Scanner) ScanStream(ctx context.Context, cfg ScanConfig) (<-chan ProbeO
 func (s *Scanner) probeTarget(ctx context.Context, tgt target, cfg ScanConfig, resultCh chan<- ProbeOutput, rateTicker *time.Ticker) {
 	prober := s.prober
 	dialer := s.dialer(rateTicker.C, cfg.gentle)
+	dialer.skipSilent = cfg.skipSilent
 	if p, ok := prober.(*tlsProber); ok {
 		prober = &tlsProber{logger: p.logger, dialer: dialer}
 	}
@@ -546,6 +548,8 @@ func (s *Scanner) ScanHostname(ctx context.Context, fqdn string, ports []int, ti
 		MaxConnPerSec:  DefaultMaxConnPerSec,
 		DeepEnum:       deepEnum,
 		SkipSNIReprobe: true,
+		// A requested analysis always connects; only bulk discovery skips.
+		skipSilent: !deepEnum,
 	}
 
 	targets := make([]target, 0, len(ports))
