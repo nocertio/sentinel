@@ -634,9 +634,9 @@ func TestDoSigned_SendsVersionHeader(t *testing.T) {
 	const sentinelKeyID = "sentinel-1"
 	const signingKeyID = "server-1"
 
-	var gotVersion string
+	var gotVersion, gotConfig string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotVersion = r.Header.Get("X-Sentinel-Version")
+		gotVersion, gotConfig = r.Header.Get("X-Sentinel-Version"), r.Header.Get("X-Sentinel-Config")
 		if got := r.Header.Get("X-Sentinel-Features"); got != "gentle-scan-v1" {
 			t.Errorf("expected gentle scan capability, got %q", got)
 		}
@@ -677,6 +677,16 @@ func TestDoSigned_SendsVersionHeader(t *testing.T) {
 	}
 	if gotVersion != "1.2.3" {
 		t.Errorf("expected X-Sentinel-Version %q, got %q", "1.2.3", gotVersion)
+	}
+	if gotConfig != "" {
+		t.Errorf("X-Sentinel-Config sent with an accepted configuration: %q", gotConfig)
+	}
+	c.ReportRestoredConfig()
+	if _, err := c.GetTasks(context.Background()); err != nil {
+		t.Fatalf("GetTasks: %v", err)
+	}
+	if gotConfig != "restored" {
+		t.Errorf("X-Sentinel-Config = %q, want restored", gotConfig)
 	}
 }
 

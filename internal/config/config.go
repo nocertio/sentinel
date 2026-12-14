@@ -60,6 +60,10 @@ type Config struct {
 	PollingInterval          time.Duration `yaml:"polling_interval"`
 	KeyRotationCheckInterval time.Duration `yaml:"key_rotation_check_interval"`
 	KeyRotationMargin        time.Duration `yaml:"key_rotation_margin"`
+
+	// Restored is set when the configuration file was rejected and this one
+	// comes from the working copy.
+	Restored bool `yaml:"-"`
 }
 
 // KubernetesCluster is one cluster connection recipe: either a kubeconfig
@@ -88,7 +92,7 @@ func Load(path string) (*Config, error) {
 	cfg := &Config{}
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	// Reject unknown keys so a typo'd kill switch (allow_network_scam: false) is
-	// a startup error, not a silently-ignored line that leaves scanning on.
+	// reported, not a silently-ignored line that leaves scanning on.
 	dec.KnownFields(true)
 	if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("parsing config file: %w", err)

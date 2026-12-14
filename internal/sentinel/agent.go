@@ -81,6 +81,10 @@ type Sentinel struct {
 	localScanning atomic.Bool
 	kubeScanning  atomic.Bool
 
+	// Concurrent scans share one presence heartbeat.
+	heartbeatMu   sync.Mutex
+	lastHeartbeat time.Time
+
 	// Filesystem scanner
 	fsScanner *filesystem.Scanner
 
@@ -98,6 +102,8 @@ type Sentinel struct {
 	// Any loop can receive the first signed answer.
 	readyMu sync.Mutex
 	ready   bool
+	// OnReady, when set before Run, runs on the first signed answer.
+	OnReady func()
 	// Owned by the polling loop: set once the backend accepted this process.
 	verifiedPoll bool
 	// Sweep progress is owned by the poll loop, not the scanner workers.
@@ -186,6 +192,9 @@ func (s *Sentinel) connect(kf *keystore.KeyFile) error {
 	s.sentinelID = kf.SentinelID
 	s.client = transport.NewClient(s.cfg.ServerURL, kf.SentinelID, kf.KeyID, privKey, signingPub, kf.SigningKeyID, version.Version, s.process, s.logger)
 	s.client.OnSignedResponse(s.markReady)
+	if s.cfg.Restored {
+		s.client.ReportRestoredConfig()
+	}
 	return nil
 }
 
@@ -196,6 +205,9 @@ func (s *Sentinel) markReady() {
 	defer s.readyMu.Unlock()
 	if s.ready {
 		return
+	}
+	if s.OnReady != nil {
+		s.OnReady()
 	}
 	if err := notifyReady(); err != nil {
 		s.logger.Warn("could not notify service readiness", "error", err)
@@ -423,15 +435,59 @@ func (s *Sentinel) pollOnce(ctx context.Context) error {
 		return nil
 	}
 
-	for _, task := range resp.Tasks {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := s.dispatchTask(ctx, task); err != nil {
-			s.logger.Warn("task failed", "task_id", task.ID, "type", task.Type, "error", err)
-		}
+	s.runTasks(ctx, resp.Tasks, hostnameWorkers(resp.Config))
+	return ctx.Err()
+}
+
+// A hostname scan spends most of its time waiting on filtered ports. The
+// per-address connection budget still applies across all of them.
+const maxHostnameWorkers = 10
+
+func hostnameWorkers(cfg transport.SentinelConfig) int {
+	if cfg.GentleScan {
+		return 1
 	}
-	return nil
+	return maxHostnameWorkers
+}
+
+// runTasks returns once every task is finished. Only plain hostname scans
+// overlap: a cipher enumeration has a time limit that other names on the same
+// address would use up.
+func (s *Sentinel) runTasks(ctx context.Context, tasks []transport.TaskResponse, workers int) {
+	slots := make(chan struct{}, workers)
+	var running sync.WaitGroup
+	defer running.Wait()
+	for _, task := range tasks {
+		run := func() {
+			if err := s.dispatchTask(ctx, task); err != nil {
+				s.logger.Warn("task failed", "task_id", task.ID, "type", task.Type, "error", err)
+			}
+		}
+		if !isPlainHostnameScan(task) {
+			running.Wait()
+			if ctx.Err() != nil {
+				return
+			}
+			run()
+			continue
+		}
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		running.Go(func() {
+			defer func() { <-slots }()
+			run()
+		})
+	}
+}
+
+func isPlainHostnameScan(task transport.TaskResponse) bool {
+	var p commonsentinel.NetworkScanPayload
+	return task.Type == commonsentinel.TaskTypeNetworkScan &&
+		json.Unmarshal(task.Payload, &p) == nil &&
+		p.Fqdn != "" && len(p.Targets) == 0 && !p.DeepEnum
 }
 
 // applyConfig caches the freshest org-level scan config under the agent's
@@ -693,10 +749,7 @@ func (s *Sentinel) triggerKubernetesScan(ctx context.Context, taskID string) {
 	// final reconciliation report; heartbeat failures do not stop the sweep.
 	heartbeatCtx, stopHeartbeats := context.WithCancel(sweepCtx)
 	heartbeatsDone := make(chan struct{})
-	interval := s.batchTimeout
-	if interval <= 0 {
-		interval = batchTimeout
-	}
+	interval := s.batchWait()
 	go func() {
 		defer close(heartbeatsDone)
 		timer := time.NewTicker(interval)
@@ -746,12 +799,28 @@ func buildKubernetesReport(taskID string, res *kubernetes.SweepResult) *transpor
 	}
 }
 
+func (s *Sentinel) batchWait() time.Duration {
+	if s.batchTimeout <= 0 {
+		return batchTimeout
+	}
+	return s.batchTimeout
+}
+
 // sendHeartbeat posts a bare partial report during a long, silent scan so the
 // backend's per-request last_seen update keeps the sentinel shown as online.
 // It carries no certs or observations and never finalizes the task (partial,
 // not completed); presence is refreshed by the auth middleware regardless of
 // the empty body. Best-effort: a missed heartbeat only affects the UI badge.
 func (s *Sentinel) sendHeartbeat(ctx context.Context, taskID string) {
+	s.heartbeatMu.Lock()
+	due := time.Since(s.lastHeartbeat) >= s.batchWait()/2
+	if due {
+		s.lastHeartbeat = time.Now()
+	}
+	s.heartbeatMu.Unlock()
+	if !due {
+		return
+	}
 	report := &transport.ReportRequest{
 		TaskID: taskID,
 		Status: commonsentinel.ReportStatusPartial,
@@ -830,10 +899,7 @@ func (s *Sentinel) collectAndPushNetwork(ctx context.Context, resultCh <-chan sc
 		batchBytes = 0
 	}
 
-	bt := s.batchTimeout
-	if bt <= 0 {
-		bt = batchTimeout
-	}
+	bt := s.batchWait()
 	timer := time.NewTimer(bt)
 	defer timer.Stop()
 
@@ -1050,15 +1116,6 @@ func (s *Sentinel) triggerHostnameScan(ctx context.Context, taskID, fqdn string,
 		return
 	}
 
-	if !s.scanning.CompareAndSwap(false, true) {
-		s.logger.Info("scan already in progress, skipping", "task_id", taskID, "fqdn", fqdn)
-		if taskID != "" {
-			s.reportTask(ctx, taskID, commonsentinel.ReportStatusFailed)
-		}
-		return
-	}
-	defer s.scanning.Store(false)
-
 	scanCtx, cancel := context.WithCancel(ctx)
 	resultCh, meta := s.scanner.ScanHostname(scanCtx, fqdn, ports, defaultScanTimeout, deepEnum)
 	defer func() {
@@ -1077,15 +1134,6 @@ func (s *Sentinel) triggerTargetedScan(ctx context.Context, taskID string, specs
 	if !*s.cfg.AllowNetworkScan {
 		return
 	}
-
-	if !s.scanning.CompareAndSwap(false, true) {
-		s.logger.Info("scan already in progress, skipping", "task_id", taskID)
-		if taskID != "" {
-			s.reportTask(ctx, taskID, commonsentinel.ReportStatusFailed)
-		}
-		return
-	}
-	defer s.scanning.Store(false)
 
 	targets := make([]scanner.Target, 0, len(specs))
 	for _, spec := range specs {

@@ -290,36 +290,11 @@ func TestRunFilesystemScanRejectsWhenDisabled(t *testing.T) {
 	})
 }
 
-// TestRunNetworkScanWithFqdnPayload verifies the payload {fqdn, ports} parses
-// cleanly and reaches the FQDN branch. The scanning guard is pre-set so the
-// scan coalesces, which makes triggerHostnameScan report Failed - we assert on
-// that report rather than on a recovered panic.
 func TestRunNetworkScanWithFqdnPayload(t *testing.T) {
-	rec := &reportRecorder{}
-	s := newTestSentinelWithClient(t, rec.server(t), true)
-	s.applyConfig(transport.SentinelConfig{
-		IPRanges:    []string{"10.0.0.0/24"},
-		Ports:       []int{443},
-		ScanEnabled: true,
-	})
-
-	// Pre-acquire the scanning guard so triggerHostnameScan coalesces.
-	s.scanning.Store(true)
-
-	payload, err := json.Marshal(map[string]any{
-		"fqdn":  "example.com",
+	require.Equal(t, []string{"fixture.invalid:443", "fixture.invalid:8443"}, probedByTask(t, map[string]any{
+		"fqdn":  "fixture.invalid",
 		"ports": []int{443, 8443},
-	})
-	require.NoError(t, err)
-
-	task := transport.TaskResponse{
-		ID:      "task-fqdn",
-		Type:    commonsentinel.TaskTypeNetworkScan,
-		Payload: payload,
-	}
-
-	require.NoError(t, s.runNetworkScan(context.Background(), task))
-	require.Equal(t, []string{commonsentinel.ReportStatusFailed}, rec.statuses)
+	}))
 }
 
 // TestRunNetworkScanFqdnEmptyPortsReportsFailed verifies that an FQDN task
@@ -346,38 +321,12 @@ func TestRunNetworkScanFqdnEmptyPortsReportsFailed(t *testing.T) {
 	assert.False(t, s.scanning.Load())
 }
 
-// TestRunNetworkScanWithDeepEnumPayload verifies that a payload carrying
-// deep_enum=true parses cleanly and reaches the FQDN dispatch path
-// (alongside the existing fqdn/ports fields). The actual enum call is
-// covered at the scanner level; here we only assert the wire field
-// flows from JSON through to the trigger function without a parse error.
 func TestRunNetworkScanWithDeepEnumPayload(t *testing.T) {
-	rec := &reportRecorder{}
-	s := newTestSentinelWithClient(t, rec.server(t), true)
-	s.applyConfig(transport.SentinelConfig{
-		IPRanges:    []string{"10.0.0.0/24"},
-		Ports:       []int{443},
-		ScanEnabled: true,
-	})
-
-	// Pre-acquire the scanning guard so triggerHostnameScan coalesces.
-	s.scanning.Store(true)
-
-	payload, err := json.Marshal(map[string]any{
-		"fqdn":      "example.com",
+	require.Equal(t, []string{"fixture.invalid:443"}, probedByTask(t, map[string]any{
+		"fqdn":      "fixture.invalid",
 		"ports":     []int{443},
 		"deep_enum": true,
-	})
-	require.NoError(t, err)
-
-	task := transport.TaskResponse{
-		ID:      "task-deep-enum",
-		Type:    commonsentinel.TaskTypeNetworkScan,
-		Payload: payload,
-	}
-
-	require.NoError(t, s.runNetworkScan(context.Background(), task))
-	require.Equal(t, []string{commonsentinel.ReportStatusFailed}, rec.statuses)
+	}))
 }
 
 // startTargetedScanTLSServer starts a real TLS 1.2-minimum listener on

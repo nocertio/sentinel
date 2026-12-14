@@ -149,6 +149,7 @@ type Client struct {
 	logger         *slog.Logger
 	process        ProcessIdentity
 	onSigned       func()
+	configRestored bool
 }
 
 func is2xx(status int) bool {
@@ -175,6 +176,10 @@ func NewClient(baseURL, sentinelID, keyID string, privateKey ed25519.PrivateKey,
 		process:       process,
 	}
 }
+
+// ReportRestoredConfig tells the backend on every request that config.yaml was
+// rejected. The reason stays on the host. Call it before the first request.
+func (c *Client) ReportRestoredConfig() { c.configRestored = true }
 
 // OnSignedResponse runs f after each response the backend signed, whatever its status.
 func (c *Client) OnSignedResponse(f func()) {
@@ -524,6 +529,9 @@ func (c *Client) doSigned(ctx context.Context, method, path string, body []byte)
 		// Advisory, unsigned: lets the backend refresh this agent's stored
 		// version on the poll heartbeat (in-place upgrades never re-enroll).
 		req.Header.Set("X-Sentinel-Version", c.version)
+	}
+	if c.configRestored {
+		req.Header.Set("X-Sentinel-Config", "restored")
 	}
 
 	if err := signing.SignRequest(req, body, privateKey, keyID); err != nil {

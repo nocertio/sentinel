@@ -17,6 +17,55 @@ import (
 type hostBudget struct {
 	mu    sync.Mutex
 	hosts map[netip.Addr]*hostSlot
+	ports map[netip.AddrPort]portHistory
+}
+
+// Names behind one address share its ports, and each silent port would cost
+// every one of them a timeout. A port that answered recently is never silent,
+// so a short outage does not hide it.
+type portHistory struct {
+	answered bool
+	timeouts int
+	last     time.Time
+}
+
+const (
+	silentPortTimeouts = 2
+	portHistoryAge     = 5 * time.Minute
+	maxPortHistory     = 4096
+)
+
+func (b *hostBudget) isSilent(addr netip.AddrPort) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	port := b.recentPort(addr)
+	return !port.answered && port.timeouts >= silentPortTimeouts
+}
+
+func (b *hostBudget) recordDial(addr netip.AddrPort, timedOut bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	port := b.recentPort(addr)
+	if timedOut {
+		port.timeouts++
+	} else {
+		port.answered = true
+	}
+	// Age counts from the last answer, or from the last timeout without one.
+	if !timedOut || !port.answered {
+		port.last = time.Now()
+	}
+	if b.ports == nil || len(b.ports) >= maxPortHistory {
+		b.ports = make(map[netip.AddrPort]portHistory)
+	}
+	b.ports[addr] = port
+}
+
+func (b *hostBudget) recentPort(addr netip.AddrPort) portHistory {
+	if port := b.ports[addr]; time.Since(port.last) < portHistoryAge {
+		return port
+	}
+	return portHistory{}
 }
 
 type hostSlot struct {
@@ -108,6 +157,7 @@ type scanDialer struct {
 	ticks          <-chan time.Time
 	gap            time.Duration
 	blockLocal     bool
+	skipSilent     bool
 	interfaceAddrs func() ([]net.Addr, error)
 	connected      atomic.Int64
 }
@@ -116,7 +166,10 @@ type scanDialer struct {
 // the waits for our own per-host and per-second limits.
 func (d *scanDialer) hostTime() time.Duration { return time.Duration(d.connected.Load()) }
 
-var errLocalScanDisabled = errors.New("host-local connections are disabled")
+var (
+	errLocalScanDisabled = errors.New("host-local connections are disabled")
+	errSilentPort        = errors.New("port skipped after repeated timeouts on this address")
+)
 
 // Compare host addresses, not interface subnets: other machines on the same
 // private network remain legitimate targets. Unmap IPv4 and ignore IPv6 zones
@@ -182,12 +235,28 @@ func (d *scanDialer) DialContextWithTimeout(ctx context.Context, network, addres
 			release()
 			return nil, err
 		}
+		target, err := netip.ParseAddrPort(net.JoinHostPort(ip.Unmap().String(), port))
+		if err != nil {
+			release()
+			return nil, err
+		}
+		if d.skipSilent && d.hosts.isSilent(target) {
+			release()
+			lastErr = errSilentPort
+			continue
+		}
 		started := time.Now()
 		finish := sync.OnceFunc(func() {
 			d.connected.Add(int64(time.Since(started)))
 			release()
 		})
-		conn, err := tlsprobe.DialContext(ctx, &net.Dialer{}, network, net.JoinHostPort(ip.String(), port), timeout)
+		conn, err := tlsprobe.DialContext(ctx, &net.Dialer{}, network, target.String(), timeout)
+		// The dialer can time out on the scan's own deadline just before ctx reports it.
+		deadline, limited := ctx.Deadline()
+		if d.skipSilent && ctx.Err() == nil && (!limited || time.Now().Before(deadline)) {
+			var netErr net.Error
+			d.hosts.recordDial(target, errors.As(err, &netErr) && netErr.Timeout())
+		}
 		if err == nil {
 			return &budgetConn{Conn: conn, release: finish}, nil
 		}
