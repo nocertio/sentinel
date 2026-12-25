@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -230,4 +234,67 @@ func TestUnsignedRetryAfterIsCapped(t *testing.T) {
 			})
 		})
 	}
+}
+
+// silencedConn drops writes the way a firewall does after losing the connection
+// state: no error, no reset.
+type silencedConn struct {
+	net.Conn
+	silenced atomic.Bool
+}
+
+func (c *silencedConn) Write(p []byte) (int, error) {
+	if c.silenced.Load() {
+		return len(p), nil
+	}
+	return c.Conn.Write(p)
+}
+
+func TestSilentlyDroppedHTTP2ConnectionIsReplaced(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.ProtoMajor != 2 {
+				t.Errorf("request used %s", r.Proto)
+			}
+		}))
+		srv.EnableHTTP2 = true
+		serverSide := srv.Client().Transport.(*http.Transport)
+
+		var conns []*silencedConn
+		backend := sharedTransport.Clone()
+		backend.Proxy = nil
+		backend.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := serverSide.DialTLSContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			wrapped := &silencedConn{Conn: conn.(*tls.Conn).NetConn()}
+			conns = append(conns, wrapped)
+			return tls.Client(wrapped, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}}), nil
+		}
+		client := &http.Client{Timeout: httpClientTimeout, Transport: backend}
+		defer client.CloseIdleConnections()
+		get := func() error {
+			resp, err := client.Get("https://example.com/")
+			if err != nil {
+				return err
+			}
+			return resp.Body.Close()
+		}
+
+		if err := get(); err != nil {
+			t.Fatal(err)
+		}
+		conns[0].silenced.Store(true)
+		if err := get(); err == nil {
+			t.Fatal("a request on the dropped connection succeeded")
+		}
+		time.Sleep(30 * time.Second)
+		if err := get(); err != nil {
+			t.Fatalf("the dropped connection was used again: %v", err)
+		}
+		if len(conns) != 2 {
+			t.Fatalf("connections: %d, want 2", len(conns))
+		}
+	})
 }

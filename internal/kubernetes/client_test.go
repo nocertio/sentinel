@@ -5,9 +5,13 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -226,4 +230,30 @@ func TestListTLSSecretsStreamsPerPage(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, complete)
 	assert.Equal(t, []string{"p1-tls", "p2-tls"}, order)
+}
+
+func TestIdleClusterConnectionIsClosed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("{}"))
+		}))
+		var closed atomic.Int32
+		srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+			if state == http.StateClosed {
+				closed.Add(1)
+			}
+		}
+		dial := srv.Client().Transport.(*http.Transport).DialContext
+		c, err := newFromRESTConfig(&restConfig{server: srv.URL})
+		require.NoError(t, err)
+		c.httpc.Transport.(*http.Transport).DialContext = dial
+
+		_, complete, err := collectSecrets(c, "")
+		require.NoError(t, err)
+		require.True(t, complete)
+		require.Zero(t, closed.Load())
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		require.EqualValues(t, 1, closed.Load())
+	})
 }

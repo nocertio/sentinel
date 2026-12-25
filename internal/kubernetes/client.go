@@ -134,6 +134,8 @@ func newFromRESTConfig(rc *restConfig) (*clusterClient, error) {
 				// backend traffic (many customers force a forward proxy).
 				Proxy:           http.ProxyFromEnvironment,
 				TLSClientConfig: tlsCfg,
+				// Each sweep builds its own transport.
+				IdleConnTimeout: 30 * time.Second,
 			},
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse

@@ -174,7 +174,7 @@ func TestLocalScanGuardCoversCIDRAndEnumeration(t *testing.T) {
 	}
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
-	_, complete := s.runCipherEnum(ctx, "localhost", "127.0.0.1", port, 100*time.Millisecond, ticker)
+	_, complete := s.runCipherEnum(ctx, "localhost", "127.0.0.1", port, 100*time.Millisecond, ticker, nil)
 	require.False(t, complete)
 	require.Zero(t, connections.Load())
 }

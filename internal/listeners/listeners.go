@@ -31,6 +31,9 @@ import (
 const (
 	procTCPPath  = "/proc/net/tcp"
 	procTCP6Path = "/proc/net/tcp6"
+	procIPv6Path = "/proc/net/if_inet6"
+
+	ipv6LoopbackHex = "00000000000000000000000000000001"
 
 	// stateListen is the TCP_LISTEN value in /proc/net/tcp (column `st`).
 	stateListen = "0A"
@@ -77,7 +80,9 @@ func Enumerate() ([]Target, bool) {
 	defer close4()
 	v6, close6, v6OK := openProcChecked(procTCP6Path)
 	defer close6()
-	targets, parsedOK := enumerateChecked(v4, v6)
+	interfaces, closeInterfaces, interfacesOK := openProcChecked(procIPv6Path)
+	defer closeInterfaces()
+	targets, parsedOK := enumerateChecked(v4, v6, !interfacesOK || hasIPv6Loopback(interfaces))
 	return targets, v4OK && v6OK && parsedOK
 }
 
@@ -96,11 +101,11 @@ func openProcChecked(path string) (io.Reader, func(), bool) {
 
 // enumerate is the testable core: it consumes the two /proc streams.
 func enumerate(v4r, v6r io.Reader) []Target {
-	targets, _ := enumerateChecked(v4r, v6r)
+	targets, _ := enumerateChecked(v4r, v6r, true)
 	return targets
 }
 
-func enumerateChecked(v4r, v6r io.Reader) ([]Target, bool) {
+func enumerateChecked(v4r, v6r io.Reader, ipv6Loopback bool) ([]Target, bool) {
 	seen := make(map[string]bool)
 	var targets []Target
 	add := func(host string, port int) {
@@ -124,6 +129,9 @@ func enumerateChecked(v4r, v6r io.Reader) ([]Target, bool) {
 		if denyPorts[l.port] {
 			continue
 		}
+		if l.ip == netip.IPv6Unspecified() && !ipv6Loopback {
+			l.ip = netip.IPv4Unspecified()
+		}
 		add(dialHost(l.ip), l.port)
 	}
 
@@ -134,6 +142,18 @@ func enumerateChecked(v4r, v6r io.Reader) ([]Target, bool) {
 		complete = false
 	}
 	return targets, complete
+}
+
+// hasIPv6Loopback reads /proc/net/if_inet6. ::1 is not assigned when IPv6 is
+// disabled by sysctl, yet services can still listen on ::.
+func hasIPv6Loopback(r io.Reader) bool {
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		if strings.HasPrefix(sc.Text(), ipv6LoopbackHex) {
+			return true
+		}
+	}
+	return sc.Err() != nil
 }
 
 type listener struct {

@@ -204,6 +204,30 @@ func TestKeyRotationAtStartupAndAfterTemporaryFailure(t *testing.T) {
 	}
 }
 
+func TestReadOnlyKeyFileStillRotatesAndNamesTheCause(t *testing.T) {
+	s, _, b := rotationAgent(t)
+	s.cfg.KeyRotationCheckInterval = 10 * time.Millisecond
+	logs := &rotationLogs{}
+	s.logger = slog.New(slog.NewTextHandler(logs, nil))
+	// The file opens for reading, but nothing can be created next to it in /proc.
+	held, err := os.Open(s.cfg.KeyFile)
+	require.NoError(t, err)
+	defer func() { _ = held.Close() }()
+	s.cfg.KeyFile = fmt.Sprintf("/proc/self/fd/%d", held.Fd())
+	s.store = keystore.NewStore(s.cfg.KeyFile)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	require.NoError(t, s.keyRotationLoop(ctx))
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	require.NotEmpty(t, b.requests)
+	require.Equal(t, 1, strings.Count(logs.bytes.String(), "key rotation failed"))
+	require.Contains(t, logs.bytes.String(), "path="+s.cfg.KeyFile)
+	require.Contains(t, logs.bytes.String(), "operation not permitted")
+}
+
 func TestRotationSaveFailureKeepsHeldIdentity(t *testing.T) {
 	s, kf, b := rotationAgent(t)
 	original := *kf
