@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 
@@ -83,24 +84,7 @@ func Probe(ctx context.Context, host string, port int, opts Options) (*Result, e
 		peerIP = tcpAddr.IP.String()
 	}
 
-	alpn := DefaultALPN
-	if opts.DisableALPN {
-		alpn = nil
-	}
-	tlsConn := tls.Client(tcpConn, &tls.Config{
-		InsecureSkipVerify: true,
-		ServerName:         serverName,
-		NextProtos:         alpn,
-		// Inventory probe: negotiate down to TLS 1.0 so a legacy-only endpoint
-		// is still observed (cert + negotiated version) instead of vanishing.
-		// MaxVersion stays unset, so TLS 1.3 remains enabled and preferred with
-		// modern servers. CipherSuites offers the explicit ≤1.2 legacy set; it
-		// has no effect on the (non-configurable) TLS 1.3 suites Go negotiates.
-		MinVersion:   tls.VersionTLS10,
-		CipherSuites: legacyCipherSuites,
-		// Use Go's default groups to observe exchanges supported by the active
-		// toolchain, including newly supported post-quantum groups.
-	})
+	tlsConn := tls.Client(tcpConn, clientConfig(serverName, opts.DisableALPN))
 
 	handshakeCtx, handshakeCancel := context.WithTimeout(ctx, opts.HandshakeTimeout)
 	defer handshakeCancel()
@@ -149,6 +133,54 @@ func Probe(ctx context.Context, host string, port int, opts Options) (*Result, e
 	}
 
 	return result, nil
+}
+
+func clientConfig(serverName string, disableALPN bool) *tls.Config {
+	alpn := DefaultALPN
+	if disableALPN {
+		alpn = nil
+	}
+	return &tls.Config{
+		InsecureSkipVerify: true,
+		ServerName:         serverName,
+		NextProtos:         alpn,
+		// Inventory probe: negotiate down to TLS 1.0 so a legacy-only endpoint
+		// is still observed (cert + negotiated version) instead of vanishing.
+		// MaxVersion stays unset, so TLS 1.3 remains enabled and preferred with
+		// modern servers. CipherSuites offers the explicit ≤1.2 legacy set; it
+		// has no effect on the (non-configurable) TLS 1.3 suites Go negotiates.
+		MinVersion:   tls.VersionTLS10,
+		CipherSuites: legacyCipherSuites,
+		// Use Go's default groups to observe exchanges supported by the active
+		// toolchain, including newly supported post-quantum groups.
+	}
+}
+
+// Answers reports whether the server replies to Probe's ClientHello with a
+// handshake record. It stops at the record header, so no certificate is parsed.
+func Answers(ctx context.Context, host string, port int, opts Options) bool {
+	opts = opts.withDefaults()
+	conn, err := DialContext(ctx, opts.Dialer, "tcp", net.JoinHostPort(host, strconv.Itoa(port)), opts.ConnectTimeout)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(ctx, opts.HandshakeTimeout)
+	defer cancel()
+	first := &headerConn{Conn: conn}
+	_ = tls.Client(first, clientConfig(host, opts.DisableALPN)).HandshakeContext(ctx)
+	return first.header[0] == 22
+}
+
+// headerConn reads one record header, then fails every read.
+type headerConn struct {
+	net.Conn
+	header [5]byte
+}
+
+func (c *headerConn) Read([]byte) (int, error) {
+	_, _ = io.ReadFull(c.Conn, c.header[:])
+	return 0, io.ErrUnexpectedEOF
 }
 
 func extractTLSObservation(state *tls.ConnectionState) *certinfo.TLSObservation {

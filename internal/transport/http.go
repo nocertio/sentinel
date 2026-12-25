@@ -124,6 +124,9 @@ var sharedTransport = &http.Transport{
 	Proxy:             http.ProxyFromEnvironment,
 	TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
 	ForceAttemptHTTP2: true,
+	// Without a health check, a connection silently dropped by a firewall is
+	// used again until the kernel gives up on it, about 15 minutes later.
+	HTTP2: &http.HTTP2Config{SendPingTimeout: 30 * time.Second},
 }
 
 // noRedirect stops the HTTP client from following 3xx responses. The backend

@@ -14,6 +14,7 @@ fi
 
 chown -R nocert-sentinel:nocert-sentinel /etc/nocert-sentinel
 
+not_running=
 # Only touch systemd when it is the running init. Testing for the binary isn't
 # enough: in containers/chroots systemctl can exist while systemd isn't PID 1,
 # and calling it there aborts the install under `set -e`.
@@ -25,6 +26,10 @@ if [ -d /run/systemd/system ]; then
         masked*) ;;
         *)
             systemctl enable nocert-sentinel
+            # Read before the restart below, which goes through an inactive state.
+            case "$(systemctl is-active nocert-sentinel 2>/dev/null)" in
+                inactive | failed | deactivating) not_running=1 ;;
+            esac
             # On upgrade, restart to pick up the new binary; no-op on first install
             # (the operator starts the service after enrollment).
             # Backend availability must not leave the package half-configured. The
@@ -43,7 +48,10 @@ fi
 KEY_FILE=/etc/nocert-sentinel/sentinel-key.json
 
 echo ""
-if [ -f "$KEY_FILE" ]; then
+if [ -f "$KEY_FILE" ] && [ -n "$not_running" ]; then
+    echo "nocert-sentinel installed. This host is already enrolled, but the service is not running. Start it:"
+    echo "  sudo systemctl start nocert-sentinel"
+elif [ -f "$KEY_FILE" ]; then
     echo "nocert-sentinel upgraded. This host is already enrolled. Nothing to do."
 else
     echo "nocert-sentinel installed. Enroll this host to register it and start the service:"

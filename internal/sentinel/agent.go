@@ -85,8 +85,9 @@ type Sentinel struct {
 	heartbeatMu   sync.Mutex
 	lastHeartbeat time.Time
 
-	// Filesystem scanner
-	fsScanner *filesystem.Scanner
+	discoverFilesystem func(ctx context.Context, certDirs []string, cfgRoot string) *filesystem.FSScanResult
+	// Zero falls back to filesystemSweepTimeout; overridable in tests.
+	fsSweepTimeout time.Duration
 
 	// Kubernetes connector
 	kubeScanner *kubernetes.Scanner
@@ -115,15 +116,15 @@ func New(cfg *config.Config, logger *slog.Logger) *Sentinel {
 	networkScanner := scanner.New(logger)
 	networkScanner.SetAllowLocalScan(cfg.AllowLocalScan == nil || *cfg.AllowLocalScan)
 	return &Sentinel{
-		cfg:          cfg,
-		store:        keystore.NewStore(cfg.KeyFile),
-		scanner:      networkScanner,
-		fsScanner:    filesystem.NewScanner(),
-		kubeScanner:  kubernetes.NewScanner(logger),
-		logger:       logger,
-		machineID:    keystore.CurrentMachineID(),
-		process:      transport.NewProcessIdentity(bootIDPath),
-		batchTimeout: batchTimeout,
+		cfg:                cfg,
+		store:              keystore.NewStore(cfg.KeyFile),
+		scanner:            networkScanner,
+		discoverFilesystem: filesystem.NewScanner().Discover,
+		kubeScanner:        kubernetes.NewScanner(logger),
+		logger:             logger,
+		machineID:          keystore.CurrentMachineID(),
+		process:            transport.NewProcessIdentity(bootIDPath),
+		batchTimeout:       batchTimeout,
 	}
 }
 
@@ -1192,21 +1193,64 @@ func (s *Sentinel) triggerLocalScan(ctx context.Context, taskID string) {
 	s.collectAndPushNetwork(ctx, resultCh, taskID, meta, true, enumerationComplete)
 }
 
+// filesystemSweepTimeout bounds a filesystem sweep: a read on a hung network
+// mount never returns and would freeze the poll loop. Even at both sweep caps
+// (10,000 certificate files, 10,000 paths referenced by configuration files), a
+// slow but healthy disk has 90 ms per file.
+const filesystemSweepTimeout = 30 * time.Minute
+
 func (s *Sentinel) triggerFilesystemScan(ctx context.Context, taskID string) {
 	if !s.fsScanning.CompareAndSwap(false, true) {
-		s.logger.Info("filesystem scan already in progress, skipping", "task_id", taskID)
+		s.logger.Warn("filesystem scan skipped: the previous one has not returned", "task_id", taskID)
 		if taskID != "" {
 			s.reportTask(ctx, taskID, commonsentinel.ReportStatusFailed)
 		}
 		return
 	}
-	defer s.fsScanning.Store(false)
 
 	start := time.Now()
 	certDirs := filesystem.SearchPaths()
 	s.logger.Info("starting filesystem scan", "cert_dirs", len(certDirs))
 
-	result := s.fsScanner.Discover(ctx, certDirs, "/etc")
+	timeout := s.fsSweepTimeout
+	if timeout <= 0 {
+		timeout = filesystemSweepTimeout
+	}
+	sweepCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	done := make(chan *filesystem.FSScanResult, 1)
+	go func() {
+		result := s.discoverFilesystem(sweepCtx, certDirs, "/etc")
+		// Only the end of the sweep allows another one, even after the timeout.
+		s.fsScanning.Store(false)
+		done <- result
+	}()
+	var result *filesystem.FSScanResult
+	select {
+	case result = <-done:
+	case <-sweepCtx.Done():
+		if ctx.Err() != nil {
+			return
+		}
+		// A slow sweep stops at the deadline with what it found; a stuck one does not.
+		select {
+		case result = <-done:
+		case <-ctx.Done():
+			return
+		case <-time.After(min(timeout, 10*time.Second)):
+		}
+	}
+	if result == nil {
+		s.logger.Error("filesystem scan did not finish in time; its result is dropped",
+			"task_id", taskID,
+			"timeout", timeout,
+			"action", "check for an unresponsive network mount under /etc or referenced by a configuration file; no new filesystem scan starts until this one returns",
+		)
+		if taskID != "" {
+			s.reportTask(ctx, taskID, commonsentinel.ReportStatusFailed)
+		}
+		return
+	}
 	if result.Truncated {
 		s.logger.Warn("filesystem sweep truncated at a hard cap; some certificates on this host went unreported",
 			"task_id", taskID,

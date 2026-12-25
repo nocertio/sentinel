@@ -3,12 +3,15 @@ package sentinel
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"time"
 
 	"nocert.io/sentinel/internal/keystore"
 	"nocert.io/sentinel/internal/transport"
 )
+
+var errKeyFileNotWritable = errors.New("cannot write the key file")
 
 func (s *Sentinel) keyRotationLoop(ctx context.Context) error {
 	first, failures := true, 0
@@ -34,6 +37,12 @@ func (s *Sentinel) keyRotationLoop(ctx context.Context) error {
 				var status *transport.HTTPError
 				if errors.As(err, &status) {
 					s.logger.Warn("key rotation failed", "status", status.StatusCode)
+				} else if errors.Is(err, errKeyFileNotWritable) {
+					s.logger.Error("key rotation failed",
+						"path", s.cfg.KeyFile,
+						"error", err,
+						"action", "make the key file and its directory writable by the service",
+					)
 				} else {
 					s.logger.Warn("key rotation failed")
 				}
@@ -108,8 +117,10 @@ func (s *Sentinel) rotateKey(ctx context.Context, kf *keystore.KeyFile) (bool, e
 	if current.SentinelID != kf.SentinelID {
 		return false, errors.New("the sentinel identity changed during key rotation")
 	}
+	// Still worth requesting when the file is known to be read-only: the backend
+	// extends the held key at each attempt.
 	if err := s.store.Save(&rotated); err != nil {
-		return true, err
+		return true, fmt.Errorf("%w: %w", errKeyFileNotWritable, err)
 	}
 	s.client.UpdateCredentials(rotated.KeyID, newPriv)
 	*kf = rotated

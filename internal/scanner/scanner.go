@@ -16,6 +16,7 @@ import (
 	"time"
 
 	commonsentinel "nocert.io/common/pkg/api/sentinel"
+	"nocert.io/common/pkg/certinfo"
 	"nocert.io/common/pkg/tlsconst"
 	"nocert.io/common/pkg/tlsenum"
 	"nocert.io/common/pkg/tlsprobe"
@@ -325,7 +326,7 @@ func (s *Scanner) probeTarget(ctx context.Context, tgt target, cfg ScanConfig, r
 		enumAttempted bool
 	)
 	if cfg.DeepEnum {
-		enumFindings, enumAttempted = s.runCipherEnum(ctx, enumSNI, probeResult.PeerIP, tgt.port, cfg.Timeout, rateTicker)
+		enumFindings, enumAttempted = s.runCipherEnum(ctx, enumSNI, probeResult.PeerIP, tgt.port, cfg.Timeout, rateTicker, probeResult.TLS)
 		if probeResult.TLS != nil {
 			pinned, err := tlsprobe.NewPinnedDialer(s.dialer(rateTicker.C, false), probeResult.PeerIP)
 			if err == nil {
@@ -496,7 +497,7 @@ func mergeProtocols(negotiated string, findings []commonsentinel.CipherFinding) 
 
 // runCipherEnum shares the scan-wide connection budget and returns partial
 // positive findings on error. The boolean attests completion of the TLS profile.
-func (s *Scanner) runCipherEnum(ctx context.Context, sniHost, peerIP string, port int, timeout time.Duration, rateTicker *time.Ticker) ([]commonsentinel.CipherFinding, bool) {
+func (s *Scanner) runCipherEnum(ctx context.Context, sniHost, peerIP string, port int, timeout time.Duration, rateTicker *time.Ticker, negotiated *certinfo.TLSObservation) ([]commonsentinel.CipherFinding, bool) {
 	base := s.dialer(rateTicker.C, false)
 	pinned, err := tlsprobe.NewPinnedDialer(base, peerIP)
 	if err != nil {
@@ -507,11 +508,11 @@ func (s *Scanner) runCipherEnum(ctx context.Context, sniHost, peerIP string, por
 	// The pinned dialer already shares admission and rate limits.
 	enumCtx, cancel := context.WithTimeout(ctx, deepEnumOverallTimeout)
 	defer cancel()
-	res, err := tlsenum.Enumerate(enumCtx, sniHost, port, tlsenum.Options{
-		DisableALPN:      true,
-		Dialer:           dialer,
-		HandshakeTimeout: timeout,
-	})
+	opts := tlsenum.Options{DisableALPN: true, Dialer: dialer, HandshakeTimeout: timeout}
+	if negotiated != nil && negotiated.TLSVersionID != nil && negotiated.CipherSuiteID != nil {
+		opts.NegotiatedVersion, opts.NegotiatedCipher = *negotiated.TLSVersionID, *negotiated.CipherSuiteID
+	}
+	res, err := tlsenum.Enumerate(enumCtx, sniHost, port, opts)
 	if err != nil {
 		s.logger.Warn("cipher enumeration failed", "host", sniHost, "port", port, "error", err)
 	}

@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
+	"syscall"
 	"time"
 
 	"nocert.io/common/pkg/tlsconst"
@@ -56,6 +58,10 @@ type Options struct {
 	DisableALPN      bool
 	Dialer           tlsprobe.ContextDialer
 	HandshakeTimeout time.Duration // per attempt; default 3s if zero
+	// NegotiatedVersion and NegotiatedCipher are what an ordinary handshake just
+	// obtained, if known. An enumeration that misses that pair is incomplete.
+	NegotiatedVersion uint16
+	NegotiatedCipher  uint16
 }
 
 const (
@@ -116,10 +122,19 @@ func Enumerate(ctx context.Context, host string, port int, opts Options) (*Resul
 			incomplete = errors.Join(incomplete, fmt.Errorf("tlsenum: %s: %w", versionLabel[ver], err))
 		}
 	}
-	if incomplete != nil {
-		return res, incomplete
+	if incomplete == nil && missesNegotiated(res.Findings, opts) {
+		incomplete = fmt.Errorf("tlsenum: negotiated cipher 0x%04X was not enumerated", opts.NegotiatedCipher)
 	}
-	return res, nil
+	return res, incomplete
+}
+
+func missesNegotiated(found []CipherFinding, opts Options) bool {
+	if versionLabel[opts.NegotiatedVersion] == "" || !slices.Contains(ciphersForVersion(opts.NegotiatedVersion), opts.NegotiatedCipher) {
+		return false
+	}
+	return !slices.ContainsFunc(found, func(f CipherFinding) bool {
+		return f.VersionID == opts.NegotiatedVersion && f.CipherID == opts.NegotiatedCipher
+	})
 }
 
 // buildClientHello constructs a minimal TLS 1.0/1.1/1.2 ClientHello record
@@ -157,6 +172,9 @@ func buildClientHelloProfile(serverName string, innerVersion uint16, ciphers []u
 		if innerVersion == versionTLS12 {
 			extBuf = append(extBuf, buildSignatureAlgorithmsExtension()...)
 		}
+		// Some servers (FIPS-mode rustls) refuse TLS 1.2 without extended_master_secret.
+		// Servers that do not know it ignore it, so tls-cert-v1 results stay comparable.
+		extBuf = append(extBuf, 0x00, 0x17, 0x00, 0x00)
 		if !disableALPN {
 			extBuf = append(extBuf, buildALPNExtension()...)
 		}
@@ -270,6 +288,7 @@ const (
 // returns:
 //   - (cipher, version, false, nil) on a valid ServerHello
 //   - (0, 0, true, nil)             on a "no acceptable suite" alert (clean terminal)
+//   - (0, 0, false, errUnexplainedClose) when the server closed without a reason
 //   - (0, 0, false, err)            on any other alert, or truncated/malformed input
 //
 // The negotiated version matters because a pre-1.3 server whose max is below the
@@ -282,10 +301,13 @@ const (
 // records are read and concatenated until the message is complete. The total
 // is bounded by maxResponseBytes via a single shared io.LimitReader.
 func parseResponse(r io.Reader) (cipher uint16, version uint16, alert bool, err error) {
-	limited := io.LimitReader(r, maxResponseBytes)
+	limited := &io.LimitedReader{R: r, N: maxResponseBytes}
 
 	recType, frag, err := readRecord(limited)
 	if err != nil {
+		if limited.N == maxResponseBytes && (errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET)) {
+			err = errUnexplainedClose
+		}
 		return 0, 0, false, err
 	}
 	switch recType {
@@ -319,6 +341,10 @@ const (
 	alertInsufficientSecurity = 71
 )
 
+// errUnexplainedClose means the server closed the connection after our offer
+// without giving a reason. It may be a refusal or a failure: see offerCiphers.
+var errUnexplainedClose = errors.New("connection closed without a reason")
+
 // classifyAlert maps a TLS alert record fragment ([level, description]) to an
 // enumeration outcome. Only "no acceptable parameters" alerts are a CLEAN
 // terminal; any other alert is an ERROR, so a truncated cipher list is never
@@ -327,6 +353,11 @@ const (
 // These descriptions are fatal in TLS 1.0-1.2. Other levels and malformed
 // fragments cannot establish a clean terminal.
 func classifyAlert(frag []byte) (cipher uint16, version uint16, alert bool, err error) {
+	// s2n-tls (CloudFront, AWS load balancers) answers most failures with a
+	// warning-level close_notify, including an offer it cannot accept.
+	if len(frag) == 2 && frag[0] == 1 && frag[1] == 0 {
+		return 0, 0, false, errUnexplainedClose
+	}
 	if len(frag) != 2 || frag[0] != 2 {
 		return 0, 0, false, fmt.Errorf("truncated alert record (%d bytes)", len(frag))
 	}
@@ -437,7 +468,7 @@ func parseServerHello(frag []byte, minVersion uint16) (cipher uint16, version ui
 		seen[typ] = true
 		// Only extensions offered by this ClientHello may appear in ServerHello.
 		switch typ {
-		case 0, 10, 11, 16:
+		case 0, 10, 11, 16, 23:
 		default:
 			return 0, 0, fmt.Errorf("unoffered extension 0x%04X", typ)
 		}
@@ -486,6 +517,31 @@ func attemptHandshake(ctx context.Context, dialer tlsprobe.ContextDialer, host s
 	return cipher, version, alert, peerIP, nil
 }
 
+// offerCiphers makes one offer. An unexplained close counts as a refusal only when
+// the same offer is closed three times and two ordinary ClientHellos in a row are
+// answered in between. Otherwise a rate limit or a dead backend behind a load
+// balancer would pass for the end of the list.
+func offerCiphers(ctx context.Context, dialer tlsprobe.ContextDialer, host string, port int,
+	innerVersion uint16, ciphers []uint16, perAttempt time.Duration, disableALPN bool) (cipher uint16, version uint16, alert bool, peerIP string, err error) {
+	control := tlsprobe.Options{Dialer: dialer, ConnectTimeout: perAttempt, HandshakeTimeout: perAttempt, DisableALPN: disableALPN}
+	for attempt := 1; ; attempt++ {
+		cipher, version, alert, peerIP, err = attemptHandshake(ctx, dialer, host, port, innerVersion, ciphers, perAttempt, disableALPN)
+		if !errors.Is(err, errUnexplainedClose) {
+			return cipher, version, alert, peerIP, err
+		}
+		if attempt == 3 {
+			return 0, 0, true, peerIP, nil
+		}
+		if attempt == 2 {
+			for range 2 {
+				if !tlsprobe.Answers(ctx, host, port, control) {
+					return 0, 0, false, peerIP, err
+				}
+			}
+		}
+	}
+}
+
 var versionLabel = map[uint16]string{
 	versionTLS10: tlsconst.VersionTLS10,
 	versionTLS11: tlsconst.VersionTLS11,
@@ -497,9 +553,9 @@ var versionLabel = map[uint16]string{
 // captured during the loop, and an error.
 //
 // A nil error is a clean terminal: either the version's ciphers were exhausted,
-// or the server cleanly declined the remaining offer with a TLS alert (a
-// genuine "no more acceptable suites"). A non-nil error means an I/O failure,
-// a malformed response, an unreachable dial, or context cancellation stopped
+// or the server declined the remaining offer, with a TLS alert (a genuine "no
+// more acceptable suites") or a confirmed close (see offerCiphers).
+// A non-nil error means an I/O failure, a malformed response, an unreachable dial, or context cancellation stopped
 // the loop before a clean terminal - the findings are then partial.
 func enumVersion(ctx context.Context, dialer tlsprobe.ContextDialer, host string, port int,
 	innerVersion uint16, target []uint16, perAttempt time.Duration, disableALPN bool) ([]CipherFinding, string, error) {
@@ -514,7 +570,7 @@ func enumVersion(ctx context.Context, dialer tlsprobe.ContextDialer, host string
 		if err := ctx.Err(); err != nil {
 			return found, peerIP, err
 		}
-		cipher, version, alert, ip, err := attemptHandshake(ctx, dialer, host, port, innerVersion, remaining, perAttempt, disableALPN)
+		cipher, version, alert, ip, err := offerCiphers(ctx, dialer, host, port, innerVersion, remaining, perAttempt, disableALPN)
 		if peerIP == "" && ip != "" {
 			peerIP = ip
 		}

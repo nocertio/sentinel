@@ -92,6 +92,25 @@ func TestEnumerate_CollapsesDualStackLoopback(t *testing.T) {
 	}
 }
 
+// With net.ipv6.conf.all.disable_ipv6=1 a dual-stack service still listens on
+// ::, is listed in tcp6 only and answers on 127.0.0.1, while ::1 does not exist.
+func TestEnumerate_WildcardIPv6WithoutIPv6Loopback(t *testing.T) {
+	const wildcard = "  sl  local_address ...\n   0: 00000000000000000000000000000000:01BB 00000000000000000000000000000000:0000 0A 0\n"
+	for _, tc := range []struct {
+		interfaces string
+		want       string
+	}{
+		{"", "127.0.0.1"},
+		{"fe800000000000000000000000000001 02 40 20 80     eth0\n", "127.0.0.1"},
+		{"00000000000000000000000000000001 01 80 10 80       lo\n", "::1"},
+	} {
+		got, complete := enumerateChecked(strings.NewReader(""), strings.NewReader(wildcard), hasIPv6Loopback(strings.NewReader(tc.interfaces)))
+		if !complete || len(got) != 1 || got[0] != (Target{Host: tc.want, Port: 443}) {
+			t.Errorf("if_inet6 %q: got %v (complete=%v), want %s:443", tc.interfaces, got, complete, tc.want)
+		}
+	}
+}
+
 func TestEnumerate_EmptyAndGarbageLinesAreIgnored(t *testing.T) {
 	in := "  sl  local_address ...\n   0: GARBAGE 00000000:0000 0A 0\n   bad line\n"
 	got := enumerate(strings.NewReader(in), strings.NewReader(""))
@@ -179,7 +198,7 @@ func TestEnumerate_CapsTargets(t *testing.T) {
 		b.WriteString(strings.ToUpper(strconv.FormatInt(int64(p), 16)))
 		b.WriteString(" 00000000:0000 0A 0\n")
 	}
-	got, complete := enumerateChecked(strings.NewReader(b.String()), strings.NewReader(""))
+	got, complete := enumerateChecked(strings.NewReader(b.String()), strings.NewReader(""), true)
 	if len(got) > maxLocalTargets {
 		t.Errorf("target count %d exceeds cap %d", len(got), maxLocalTargets)
 	}
