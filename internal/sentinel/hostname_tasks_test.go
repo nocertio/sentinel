@@ -191,7 +191,10 @@ func TestConcurrentScansShareOneHeartbeat(t *testing.T) {
 	}
 	scans.Wait()
 	require.Equal(t, int32(1), heartbeats.Load())
-	s.lastHeartbeat = time.Now().Add(-time.Minute)
+	s.lastHeartbeat = time.Now().Add(-2 * time.Minute)
+	s.sendHeartbeat(t.Context(), "early")
+	require.Equal(t, int32(1), heartbeats.Load())
+	s.lastHeartbeat = time.Now().Add(-heartbeatTicks * time.Minute)
 	s.sendHeartbeat(t.Context(), "later")
 	require.Equal(t, int32(2), heartbeats.Load())
 }

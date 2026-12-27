@@ -36,6 +36,8 @@ var registrationRetryInterval = 10 * time.Second
 const (
 	batchSize    = 50
 	batchTimeout = 30 * time.Second
+	// Heartbeats are at least this many batch waits apart.
+	heartbeatTicks = 3
 	// Leave room below the backend's 5 MiB body limit for report framing.
 	maxNetworkBatchBytes = 4 << 20
 )
@@ -90,6 +92,8 @@ type Sentinel struct {
 	discoverFilesystem func(ctx context.Context, certDirs []string, cfgRoot string) *filesystem.FSScanResult
 	// Zero falls back to filesystemSweepTimeout; overridable in tests.
 	fsSweepTimeout time.Duration
+	// Zero falls back to sweepDeliveryTimeout; overridable in tests.
+	sweepDelivery time.Duration
 
 	// Last list logged. Owned by the poll loop.
 	unreadablePaths []string
@@ -97,8 +101,8 @@ type Sentinel struct {
 	// Kubernetes connector
 	kubeScanner *kubernetes.Scanner
 
-	// batchTimeout bounds network batch waits and presence heartbeat intervals
-	// during quiet network or Kubernetes scans.
+	// batchTimeout bounds network batch waits and paces presence heartbeats
+	// during quiet scans.
 	// Zero falls back to the batchTimeout const; overridable in tests.
 	batchTimeout time.Duration
 
@@ -423,6 +427,7 @@ func (s *Sentinel) pollOnce(ctx context.Context) error {
 		return fmt.Errorf("get tasks: %w", err)
 	}
 	s.verifiedPoll = true
+	s.markSeen()
 	s.setIdentity(resp.Identity)
 
 	if resp.Identity != commonsentinel.IdentitySeparate {
@@ -685,7 +690,7 @@ func (s *Sentinel) runDNSZoneTransfer(ctx context.Context, task transport.TaskRe
 			"status", res.Status, "records", res.Records, "hostnames", len(res.Hostnames))
 		report.DNSZones = append(report.DNSZones, res)
 	}
-	if err := s.client.PostReport(ctx, report); err != nil {
+	if err := s.postSweepReport(ctx, report); err != nil {
 		s.logger.Error("failed to push dns zone report", "task_id", task.ID, "error", err)
 	}
 	return nil
@@ -723,7 +728,7 @@ func (s *Sentinel) triggerKubernetesScan(ctx context.Context, taskID string) {
 				Status:                       commonsentinel.ReportStatusCompleted,
 				KubernetesClustersConfigured: &zero,
 			}
-			if err := s.client.PostReport(ctx, report); err != nil {
+			if err := s.postSweepReport(ctx, report); err != nil {
 				s.logger.Error("failed to report task", "task_id", taskID, "error", err)
 			}
 		}
@@ -749,35 +754,15 @@ func (s *Sentinel) triggerKubernetesScan(ctx context.Context, taskID string) {
 	s.logger.Info("starting kubernetes scan", "clusters", len(clusters))
 	sweepCtx, cancel := context.WithTimeout(ctx, kubernetesSweepTimeout)
 	defer cancel()
-	// Sweeps stay synchronous and bounded, but may outlast the backend's
-	// presence window. Keep one heartbeat loop per active sweep and join it
-	// before completion. Cancel outstanding heartbeat I/O before sending the
-	// final reconciliation report; heartbeat failures do not stop the sweep.
-	heartbeatCtx, stopHeartbeats := context.WithCancel(sweepCtx)
-	heartbeatsDone := make(chan struct{})
-	interval := s.batchWait()
-	go func() {
-		defer close(heartbeatsDone)
-		timer := time.NewTicker(interval)
-		defer timer.Stop()
-		for {
-			select {
-			case <-heartbeatCtx.Done():
-				return
-			case <-timer.C:
-				s.sendHeartbeat(heartbeatCtx, taskID)
-			}
-		}
-	}()
+	stopHeartbeats := s.startHeartbeats(sweepCtx, taskID)
 	result := s.kubeScanner.Sweep(sweepCtx, clusters, opts)
 	stopHeartbeats()
-	<-heartbeatsDone
 	if result.Truncated {
 		s.logger.Warn("kubernetes sweep truncated at a hard cap; some certificates went unreported",
 			"task_id", taskID, "reported_certs", len(result.Certificates))
 	}
 
-	if err := s.client.PostReport(ctx, buildKubernetesReport(taskID, result)); err != nil {
+	if err := s.postSweepReport(ctx, buildKubernetesReport(taskID, result)); err != nil {
 		s.logger.Error("failed to push kubernetes report", "task_id", taskID, "error", err)
 		return
 	}
@@ -812,14 +797,49 @@ func (s *Sentinel) batchWait() time.Duration {
 	return s.batchTimeout
 }
 
+// startHeartbeats keeps the sentinel shown as online during a sweep that reports
+// only at its end. The returned func stops the loop and any heartbeat in flight:
+// call it before sending the final report. Heartbeat failures do not stop the
+// sweep.
+func (s *Sentinel) startHeartbeats(ctx context.Context, taskID string) (stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	interval := s.batchWait()
+	go func() {
+		defer close(done)
+		timer := time.NewTicker(interval)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				s.sendHeartbeat(ctx, taskID)
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// markSeen records a request that showed this sentinel as online.
+func (s *Sentinel) markSeen() {
+	s.heartbeatMu.Lock()
+	defer s.heartbeatMu.Unlock()
+	s.lastHeartbeat = time.Now()
+}
+
 // sendHeartbeat posts a bare partial report during a long, silent scan so the
 // backend's per-request last_seen update keeps the sentinel shown as online.
 // It carries no certs or observations and never finalizes the task (partial,
 // not completed); presence is refreshed by the auth middleware regardless of
-// the empty body. Best-effort: a missed heartbeat only affects the UI badge.
+// the empty body. Best-effort: a missed heartbeat only affects the UI badge,
+// which waits 7 minutes; one every 2 minutes or so, polls included, is enough.
 func (s *Sentinel) sendHeartbeat(ctx context.Context, taskID string) {
 	s.heartbeatMu.Lock()
-	due := time.Since(s.lastHeartbeat) >= s.batchWait()/2
+	due := time.Since(s.lastHeartbeat) >= heartbeatTicks*s.batchWait()
 	if due {
 		s.lastHeartbeat = time.Now()
 	}
@@ -833,6 +853,9 @@ func (s *Sentinel) sendHeartbeat(ctx context.Context, taskID string) {
 	}
 	if err := s.client.PostReport(ctx, report); err != nil {
 		s.logger.Debug("scan heartbeat failed", "task_id", taskID, "error", err)
+		s.heartbeatMu.Lock()
+		s.lastHeartbeat = time.Time{} // due again at the next tick
+		s.heartbeatMu.Unlock()
 	}
 }
 
@@ -880,10 +903,6 @@ func localScanCompletionReport(taskID string, keys map[string]commonsentinel.Loc
 // the report slice differs.
 func (s *Sentinel) collectAndPushNetwork(ctx context.Context, resultCh <-chan scanner.ProbeOutput, taskID string, meta *scanner.ScanMeta, local, localEnumerationComplete bool) bool {
 	targeted := !local && !meta.More
-	postReport := s.client.PostReport
-	if targeted {
-		postReport = s.postTargetedReport
-	}
 	scanTaskID := taskID
 	if scanTaskID == "" {
 		scanTaskID = meta.ScanID
@@ -897,6 +916,17 @@ func (s *Sentinel) collectAndPushNetwork(ctx context.Context, resultCh <-chan sc
 		allBatchesAccepted = true
 		batchBytes         int
 	)
+
+	postReport := func(ctx context.Context, report *transport.ReportRequest) error {
+		switch {
+		case targeted:
+			return s.postRetainedReport(ctx, report)
+		case local && allBatchesAccepted:
+			return s.postSweepReport(ctx, report)
+		default:
+			return s.client.PostReport(ctx, report)
+		}
+	}
 
 	resetBatch := func() {
 		batchCerts = nil
@@ -1178,7 +1208,7 @@ func (s *Sentinel) triggerLocalScan(ctx context.Context, taskID string) {
 		// Only an authoritative empty enumeration may remove every previous
 		// observation. A missing/truncated /proc view stays additive-only.
 		if taskID != "" {
-			if err := s.client.PostReport(ctx, localScanCompletionReport(
+			if err := s.postSweepReport(ctx, localScanCompletionReport(
 				taskID,
 				map[string]commonsentinel.LocalListenerKey{},
 				enumerationComplete && ctx.Err() == nil,
@@ -1223,6 +1253,8 @@ func (s *Sentinel) triggerFilesystemScan(ctx context.Context, taskID string) {
 	}
 	sweepCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	stopHeartbeats := s.startHeartbeats(sweepCtx, taskID)
+	defer stopHeartbeats()
 	done := make(chan *filesystem.FSScanResult, 1)
 	go func() {
 		result := s.discoverFilesystem(sweepCtx, certDirs, "/etc")
@@ -1245,6 +1277,7 @@ func (s *Sentinel) triggerFilesystemScan(ctx context.Context, taskID string) {
 		case <-time.After(min(timeout, 10*time.Second)):
 		}
 	}
+	stopHeartbeats()
 	if result == nil {
 		s.logger.Error("filesystem scan did not finish in time; its result is dropped",
 			"task_id", taskID,
@@ -1271,7 +1304,7 @@ func (s *Sentinel) triggerFilesystemScan(ctx context.Context, taskID string) {
 		}
 	}
 
-	if err := s.client.PostReport(ctx, buildFilesystemReport(taskID, result)); err != nil {
+	if err := s.postSweepReport(ctx, buildFilesystemReport(taskID, result)); err != nil {
 		s.logger.Error("failed to push filesystem report", "task_id", taskID, "error", err)
 		return
 	}

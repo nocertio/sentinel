@@ -118,6 +118,7 @@ func newTestSentinelWithClient(t *testing.T, srv *httptest.Server, allowScan boo
 
 	s := newTestSentinel(allowScan)
 	s.cfg.ServerURL = srv.URL
+	s.sweepDelivery = time.Second
 	s.client = transport.NewClient(srv.URL, "sentinel-test", "key-test", priv, serverPub, testBackendSigningKeyID, "1.2.3", transport.NewProcessIdentity(""), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	return s
 }
