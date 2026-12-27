@@ -219,6 +219,19 @@ func TestPollFailureEscalatesCredentialRejection(t *testing.T) {
 	assert.Contains(t, logs.String(), "level=ERROR", "interleaved network errors must not starve the alert")
 }
 
+func TestCredentialAlertComesBeforeTheUnitGivesUp(t *testing.T) {
+	unit, err := os.ReadFile("../../systemd/nocert-sentinel.service")
+	require.NoError(t, err)
+	require.Contains(t, string(unit), "\nTimeoutStartSec=5min\n")
+	for range 200 {
+		var elapsed time.Duration
+		for failures := 1; failures < credentialAlertAfter; failures++ {
+			elapsed += requestDelay(30*time.Second, failures, transport.ErrCredentialsRejected)
+		}
+		require.Less(t, elapsed, 5*time.Minute)
+	}
+}
+
 // TestApplyConfigCachesUnderLock verifies the freshest SentinelConfig
 // is cached under the agent mutex and exposed to scan handlers.
 func TestApplyConfigCachesUnderLock(t *testing.T) {

@@ -3,7 +3,9 @@ package sentinel
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -82,6 +84,38 @@ func TestFilesystemScanStuckOnUnresponsiveMountReleasesTheAgent(t *testing.T) {
 	require.Len(t, rec.reports, 3)
 	require.Equal(t, commonsentinel.ReportStatusCompleted, rec.reports[2].Status)
 	require.True(t, rec.reports[2].FilesystemScanComplete)
+}
+
+func TestUnreadablePathsAreLoggedOnceAndStayLocal(t *testing.T) {
+	rec := &reportRecorder{accept: true}
+	s := newTestSentinelWithClient(t, rec.server(t), true)
+	var logs bytes.Buffer
+	s.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	var unreadable []string
+	s.discoverFilesystem = func(context.Context, []string, string) *filesystem.FSScanResult {
+		return &filesystem.FSScanResult{Unreadable: unreadable}
+	}
+	const message = "cannot read some certificate locations"
+	for i, step := range []struct {
+		paths []string
+		want  int
+	}{
+		{nil, 0},
+		{[]string{"/etc/letsencrypt/live"}, 1},
+		{[]string{"/etc/letsencrypt/live"}, 1},
+		{nil, 1},
+		{[]string{"/etc/letsencrypt/live"}, 2},
+	} {
+		unreadable = step.paths
+		s.triggerFilesystemScan(t.Context(), "sweep")
+		require.Equal(t, step.want, strings.Count(logs.String(), message), "sweep %d", i)
+	}
+	require.Contains(t, logs.String(), "/etc/letsencrypt/live")
+	for _, report := range rec.reports {
+		body, err := json.Marshal(report)
+		require.NoError(t, err)
+		require.NotContains(t, string(body), "letsencrypt")
+	}
 }
 
 func TestSlowFilesystemScanReportsWhatItFoundAtTheDeadline(t *testing.T) {

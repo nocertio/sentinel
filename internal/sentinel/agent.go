@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -41,9 +42,10 @@ const (
 
 // Consecutive credential rejections before the poll loop escalates, then how
 // often it repeats the alert. These count failed polls; backoff changes the
-// elapsed time between reminders.
+// elapsed time between reminders. The first alert must come before the unit's
+// TimeoutStartSec, which stops a process that never got a signed answer.
 const (
-	credentialAlertAfter  = 5
+	credentialAlertAfter  = 3
 	credentialAlertRepeat = 20
 )
 
@@ -88,6 +90,9 @@ type Sentinel struct {
 	discoverFilesystem func(ctx context.Context, certDirs []string, cfgRoot string) *filesystem.FSScanResult
 	// Zero falls back to filesystemSweepTimeout; overridable in tests.
 	fsSweepTimeout time.Duration
+
+	// Last list logged. Owned by the poll loop.
+	unreadablePaths []string
 
 	// Kubernetes connector
 	kubeScanner *kubernetes.Scanner
@@ -1256,6 +1261,15 @@ func (s *Sentinel) triggerFilesystemScan(ctx context.Context, taskID string) {
 			"task_id", taskID,
 			"reported_certs", len(result.Observations))
 	}
+	if !slices.Equal(result.Unreadable, s.unreadablePaths) {
+		s.unreadablePaths = result.Unreadable
+		if len(result.Unreadable) > 0 {
+			s.logger.Warn("the service user cannot read some certificate locations; filesystem scans skip them",
+				"paths", result.Unreadable,
+				"action", "to monitor them, give the nocert-sentinel user access to the certificates, never to a private key: https://docs.nocert.io/sentinels/scans",
+			)
+		}
+	}
 
 	if err := s.client.PostReport(ctx, buildFilesystemReport(taskID, result)); err != nil {
 		s.logger.Error("failed to push filesystem report", "task_id", taskID, "error", err)
@@ -1266,5 +1280,6 @@ func (s *Sentinel) triggerFilesystemScan(ctx context.Context, taskID string) {
 		"task_id", taskID,
 		"certs", len(result.Observations),
 		"complete", result.Complete,
+		"unreadable", len(result.Unreadable),
 		"duration", time.Since(start))
 }

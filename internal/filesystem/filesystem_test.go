@@ -239,6 +239,7 @@ func TestDiscover_UnreadableSubdirIsIncomplete(t *testing.T) {
 
 	result := NewScanner().Discover(context.Background(), []string{dir}, t.TempDir())
 	assert.False(t, result.Complete, "an unreadable subdir must mark the sweep incomplete")
+	assert.Equal(t, []string{sub}, result.Unreadable)
 }
 
 // TestDiscover_UnreadableCertFileIsIncomplete covers the per-file read path: an
@@ -262,6 +263,49 @@ func TestDiscover_UnreadableCertFileIsIncomplete(t *testing.T) {
 
 	result := NewScanner().Discover(context.Background(), []string{dir}, t.TempDir())
 	assert.False(t, result.Complete, "an unreadable cert file must mark the sweep incomplete")
+	assert.Equal(t, []string{p}, result.Unreadable)
+}
+
+// certbot creates live/ and archive/ with mode 0700 and private keys with 0600.
+func TestDiscover_NamesUnreadableCertbotDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission checks do not apply to root")
+	}
+	live := filepath.Join(t.TempDir(), "live")
+	cert := filepath.Join(live, "www.example.com", "fullchain.pem")
+	key := filepath.Join(live, "www.example.com", "privkey.pem")
+	require.NoError(t, os.MkdirAll(filepath.Dir(cert), 0o755))
+	require.NoError(t, os.WriteFile(cert, []byte("unused"), 0o644))
+	require.NoError(t, os.WriteFile(key, []byte("unused"), 0o000))
+
+	etc := t.TempDir()
+	conf := "ssl_certificate " + cert + ";\nssl_certificate_key " + key + ";\n"
+	require.NoError(t, os.WriteFile(filepath.Join(etc, "site.conf"), []byte(conf), 0o644))
+	private := filepath.Join(etc, "sudoers.d")
+	require.NoError(t, os.Mkdir(private, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(private, 0o755) })
+
+	require.NoError(t, os.Chmod(live, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(live, 0o755) })
+	result := NewScanner().Discover(t.Context(), []string{live + "/"}, etc)
+	assert.False(t, result.Complete)
+	assert.Equal(t, []string{live}, result.Unreadable)
+
+	require.NoError(t, os.Chmod(live, 0o755))
+	result = NewScanner().Discover(t.Context(), []string{live + "/"}, etc)
+	assert.False(t, result.Complete)
+	assert.Empty(t, result.Unreadable, "a private key must stay closed")
+}
+
+func TestDiscover_BoundsUnreadablePaths(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission checks do not apply to root")
+	}
+	dir := t.TempDir()
+	for i := range maxUnreadablePaths + 5 {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.pem", i)), nil, 0o000))
+	}
+	assert.Len(t, NewScanner().Discover(t.Context(), []string{dir}, t.TempDir()).Unreadable, maxUnreadablePaths)
 }
 
 // TestDiscover_SkipsExcludedPaths verifies that IsExcluded paths are skipped

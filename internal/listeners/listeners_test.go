@@ -3,6 +3,8 @@ package listeners
 import (
 	"io"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -138,6 +140,24 @@ func TestEnumerate_MissingProcYieldsNoTargets(t *testing.T) {
 	defer close6()
 	if got := enumerate(r4, r6); len(got) != 0 {
 		t.Errorf("missing /proc should yield no targets, got %v", got)
+	}
+}
+
+func TestEnumerate_KernelWithoutIPv6IsComplete(t *testing.T) {
+	dir := t.TempDir()
+	tcp4 := filepath.Join(dir, "tcp")
+	missing := filepath.Join(dir, "missing")
+	if err := os.WriteFile(tcp4, []byte(procTCPv4), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, complete := enumerateFiles(tcp4, missing, missing); !complete || len(got) == 0 {
+		t.Errorf("no tcp6 table: got %v complete=%v, want the IPv4 listeners and complete", got, complete)
+	}
+	if _, complete := enumerateFiles(missing, missing, missing); complete {
+		t.Error("an unreadable IPv4 table must stay incomplete")
+	}
+	if _, complete := enumerateFiles(tcp4, filepath.Join(tcp4, "tcp6"), missing); complete {
+		t.Error("a tcp6 table that fails to open must stay incomplete")
 	}
 }
 

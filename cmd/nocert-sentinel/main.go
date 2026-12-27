@@ -117,7 +117,7 @@ func main() {
 		if err := finishEnroll(cfg, *configPath, logger); err != nil {
 			logger.Error("enrolled, but the service is not running the new identity",
 				"error", err,
-				"action", "sudo systemctl restart nocert-sentinel",
+				"action", "read the reason with: sudo journalctl -u nocert-sentinel -n 20",
 			)
 			os.Exit(1)
 		}
