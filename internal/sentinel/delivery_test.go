@@ -18,6 +18,7 @@ import (
 	api "nocert.io/common/pkg/api/sentinel"
 	"nocert.io/common/pkg/httpsig"
 	"nocert.io/common/pkg/tlsprobe"
+	"nocert.io/sentinel/internal/filesystem"
 	"nocert.io/sentinel/internal/scanner"
 	"nocert.io/sentinel/internal/transport"
 )
@@ -320,4 +321,74 @@ func TestTargetedDeliveryCancellationDrainsScanner(t *testing.T) {
 			require.False(t, s.scanning.Load())
 		})
 	}
+}
+
+func TestSweepReportSurvivesARefusedDelivery(t *testing.T) {
+	for name, run := range map[string]func(*Sentinel, context.Context){
+		"filesystem": func(s *Sentinel, ctx context.Context) {
+			s.discoverFilesystem = func(context.Context, []string, string) *filesystem.FSScanResult {
+				return &filesystem.FSScanResult{Complete: true}
+			}
+			s.triggerFilesystemScan(ctx, "task")
+		},
+		"kubernetes": func(s *Sentinel, ctx context.Context) { s.triggerKubernetesScan(ctx, "task") },
+		"dns zones": func(s *Sentinel, ctx context.Context) {
+			s.cfg.AllowDNSZoneTransfer = boolPtr(true)
+			require.NoError(t, s.runDNSZoneTransfer(ctx, transport.TaskResponse{ID: "task"}))
+		},
+		"local": func(s *Sentinel, ctx context.Context) {
+			outputs := make(chan scanner.ProbeOutput, 1)
+			outputs <- scanner.ProbeOutput{IP: "127.0.0.1", Port: 443, Chain: [][]byte{{0x30, 0x01}}}
+			close(outputs)
+			require.True(t, s.collectAndPushNetwork(ctx, outputs, "task", &scanner.ScanMeta{StartedAt: time.Now()}, true, true))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex
+			refused := 0
+			var accepted []transport.ReportRequest
+			s := deliverySentinel(t, func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if refused < 5 { // one more than the attempts of a single delivery
+					refused++
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				var report transport.ReportRequest
+				if err := json.NewDecoder(r.Body).Decode(&report); err != nil {
+					t.Error(err)
+				}
+				accepted = append(accepted, report)
+				deliveryReply(t, w, r, map[string]bool{"accepted": true})
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			run(s, ctx)
+			mu.Lock()
+			defer mu.Unlock()
+			require.NotEmpty(t, accepted)
+			require.Equal(t, api.ReportStatusCompleted, accepted[len(accepted)-1].Status)
+			if name == "local" {
+				require.Len(t, accepted, 2)
+				require.Len(t, accepted[0].LocalObservations, 1)
+				require.True(t, accepted[1].LocalScanComplete)
+			}
+		})
+	}
+}
+
+// A report the backend never takes must not stop the agent.
+func TestSweepReportIsDroppedAfterTheDeliveryTimeout(t *testing.T) {
+	s := deliverySentinel(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	s.sweepDelivery = 100 * time.Millisecond
+	outputs := make(chan scanner.ProbeOutput, 1)
+	outputs <- scanner.ProbeOutput{IP: "127.0.0.1", Port: 443, Chain: [][]byte{{0x30, 0x01}}}
+	close(outputs)
+	start := time.Now()
+	require.False(t, s.collectAndPushNetwork(t.Context(), outputs, "task", &scanner.ScanMeta{StartedAt: time.Now()}, true, true))
+	require.Less(t, time.Since(start), 5*time.Second)
+	require.NoError(t, t.Context().Err())
 }

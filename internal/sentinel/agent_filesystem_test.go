@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 
 	commonsentinel "nocert.io/common/pkg/api/sentinel"
 	"nocert.io/sentinel/internal/filesystem"
+	"nocert.io/sentinel/internal/transport"
 )
 
 // TestFilesystemScanningGuard verifies that triggerFilesystemScan
@@ -152,4 +154,31 @@ func TestFilesystemScanStuckDoesNotDelayShutdown(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("a stuck filesystem scan blocked the shutdown")
 	}
+}
+
+func TestLongFilesystemScanSendsHeartbeats(t *testing.T) {
+	seen := make(chan struct{})
+	var once sync.Once
+	rec := &reportRecorder{accept: true, onReport: func(r transport.ReportRequest) {
+		if r.Status == commonsentinel.ReportStatusPartial {
+			once.Do(func() { close(seen) })
+		}
+	}}
+	s := newTestSentinelWithClient(t, rec.server(t), true)
+	s.batchTimeout = 20 * time.Millisecond
+	s.discoverFilesystem = func(ctx context.Context, _ []string, _ string) *filesystem.FSScanResult {
+		select {
+		case <-seen:
+		case <-ctx.Done():
+		}
+		return &filesystem.FSScanResult{Complete: true}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	s.triggerFilesystemScan(ctx, "task")
+	require.NoError(t, ctx.Err())
+	require.GreaterOrEqual(t, len(rec.reports), 2)
+	last := rec.reports[len(rec.reports)-1]
+	require.Equal(t, commonsentinel.ReportStatusCompleted, last.Status)
+	require.True(t, last.FilesystemScanComplete)
 }
