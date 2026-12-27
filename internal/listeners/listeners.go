@@ -21,6 +21,7 @@ package listeners
 import (
 	"bufio"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net/netip"
 	"os"
@@ -76,11 +77,19 @@ type Target struct {
 // reconciliation. Missing/truncated /proc input or a target-cap truncation
 // keeps the usable targets but returns complete=false.
 func Enumerate() ([]Target, bool) {
-	v4, close4, v4OK := openProcChecked(procTCPPath)
+	return enumerateFiles(procTCPPath, procTCP6Path, procIPv6Path)
+}
+
+func enumerateFiles(tcpPath, tcp6Path, ipv6Path string) ([]Target, bool) {
+	v4, close4, v4OK := openProcChecked(tcpPath)
 	defer close4()
-	v6, close6, v6OK := openProcChecked(procTCP6Path)
+	v6, close6, v6OK := openProcChecked(tcp6Path)
 	defer close6()
-	interfaces, closeInterfaces, interfacesOK := openProcChecked(procIPv6Path)
+	// A kernel started with ipv6.disable=1 has no tcp6 table and no IPv6 socket.
+	if _, err := os.Lstat(tcp6Path); errors.Is(err, os.ErrNotExist) {
+		v6OK = true
+	}
+	interfaces, closeInterfaces, interfacesOK := openProcChecked(ipv6Path)
 	defer closeInterfaces()
 	targets, parsedOK := enumerateChecked(v4, v6, !interfacesOK || hasIPv6Loopback(interfaces))
 	return targets, v4OK && v6OK && parsedOK

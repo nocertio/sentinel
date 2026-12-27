@@ -2,7 +2,10 @@
 
 package filesystem
 
-import "strings"
+import (
+	"path/filepath"
+	"strings"
+)
 
 // searchPaths (Strategy 1) are the well-known directories that hold a host's
 // OWN certificates. The system trust store (/etc/ssl/certs, /etc/pki/tls/certs)
@@ -16,8 +19,8 @@ var searchPaths = []string{
 	// Kubernetes control-plane PKI. Self-managed clusters keep their own
 	// certs here (kubeadm: 1-year client certs; k3s/RKE2: 365-day certs
 	// renewed only on service restart). Readability as the unprivileged
-	// nocert-sentinel user varies by distro - unreadable dirs are silently
-	// skipped by the walker, so listing them costs nothing where absent.
+	// nocert-sentinel user varies by distro - unreadable dirs are
+	// skipped by the walker and named in the log.
 	"/etc/kubernetes/pki/",
 	"/var/lib/kubelet/pki/",
 	"/var/lib/rancher/k3s/server/tls/",
@@ -43,6 +46,17 @@ var excludedFiles = map[string]bool{
 	"/etc/ssl/certs/ca-bundle.crt":       true,
 }
 
+// systemBundleDir is where the RHEL family generates its trust bundles. krb5.conf
+// and ldap.conf reach them through links such as /etc/pki/tls/cert.pem. The link
+// names are not excluded: a host may use the same ones for its own certificate.
+const systemBundleDir = "/etc/pki/ca-trust/extracted/"
+
+// linksInto reports whether path resolves to a file under dir.
+func linksInto(path, dir string) bool {
+	target, err := filepath.EvalSymlinks(path)
+	return err == nil && strings.HasPrefix(target, dir)
+}
+
 // SearchPaths returns the Strategy 1 scan directories.
 func SearchPaths() []string {
 	paths := make([]string, len(searchPaths))
@@ -64,4 +78,10 @@ func IsExcluded(path string) bool {
 		}
 	}
 	return false
+}
+
+// namedLikePrivateKey matches names such as privkey.pem or server-key.pem.
+func namedLikePrivateKey(path string) bool {
+	base := strings.ToLower(filepath.Base(path))
+	return strings.HasSuffix(strings.TrimSuffix(base, filepath.Ext(base)), "key")
 }

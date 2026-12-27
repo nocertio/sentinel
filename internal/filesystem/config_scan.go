@@ -80,6 +80,6 @@ func collectConfigReferencedCertPaths(ctx context.Context, root string) ([]strin
 			seen[p] = struct{}{}
 			out = append(out, p)
 		}
-	})
+	}, nil)
 	return out, walkComplete && !capped && !readErr
 }

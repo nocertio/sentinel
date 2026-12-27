@@ -9,7 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
+	"slices"
 	"sort"
+	"strings"
 	"syscall"
 
 	"nocert.io/common/pkg/api/sentinel"
@@ -45,6 +48,8 @@ const (
 	maxPathBytesPerSweep = 3 << 19 // 1.5 MiB
 )
 
+const maxUnreadablePaths = 20
+
 var certExtensions = map[string]bool{
 	".pem": true, ".crt": true, ".cer": true, ".cert": true, ".der": true,
 }
@@ -65,6 +70,10 @@ type FSScanResult struct {
 	// certificates on this host went unreported. Distinct from a cancelled
 	// sweep so the operator can tell "under-monitored" from "interrupted".
 	Truncated bool
+	// Unreadable names, up to maxUnreadablePaths, the certificate directories and
+	// files this process may not read. It goes to the local log, never in the
+	// report. Files named like a private key are meant to be closed and left out.
+	Unreadable []string
 }
 
 // fsAgg accumulates, per fingerprint, the DER bytes, the set of paths the
@@ -93,13 +102,21 @@ func (s *Scanner) Discover(ctx context.Context, certDirs []string, cfgRoot strin
 	pathBytes := 0
 	truncated := false
 	incomplete := false
+	var unreadablePaths []string
+	unreadable := func(path string) {
+		path = filepath.Clean(path)
+		listed := func(p string) bool { return path == p || strings.HasPrefix(path, p+"/") }
+		if len(unreadablePaths) < maxUnreadablePaths && !slices.ContainsFunc(unreadablePaths, listed) {
+			unreadablePaths = append(unreadablePaths, path)
+		}
+	}
 
 	processFile := func(path string) {
 		if fileCount >= maxFiles {
 			truncated = true
 			return
 		}
-		if IsExcluded(path) {
+		if IsExcluded(path) || linksInto(path, systemBundleDir) {
 			return
 		}
 		data, err := readScanFile(path)
@@ -109,6 +126,9 @@ func (s *Scanner) Discover(ctx context.Context, certDirs []string, cfgRoot strin
 			}
 			if !errors.Is(err, os.ErrNotExist) {
 				incomplete = true
+			}
+			if errors.Is(err, os.ErrPermission) && !namedLikePrivateKey(path) {
+				unreadable(path)
 			}
 			return
 		}
@@ -164,7 +184,7 @@ func (s *Scanner) Discover(ctx context.Context, certDirs []string, cfgRoot strin
 	complete := true
 	// Strategy 1: well-known certificate directories.
 	for _, dir := range certDirs {
-		if !walkBoundedFiles(ctx, dir, isCertExt, processFile) {
+		if !walkBoundedFiles(ctx, dir, isCertExt, processFile, unreadable) {
 			complete = false
 		}
 	}
@@ -181,6 +201,7 @@ func (s *Scanner) Discover(ctx context.Context, certDirs []string, cfgRoot strin
 	complete = complete && cfgComplete && !truncated && !incomplete && ctx.Err() == nil
 	res := buildFSResult(agg, complete)
 	res.Truncated = truncated
+	res.Unreadable = unreadablePaths
 	return res
 }
 
